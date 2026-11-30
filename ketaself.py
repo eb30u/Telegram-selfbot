@@ -35,7 +35,7 @@ Setup:
 1. Obtain API_ID and API_HASH from https://my.telegram.org
 2. Create a helper bot via @BotFather, copy BOT_TOKEN, and enable Inline Mode (/setinline).
 3. Configure via .env file or edit the variables below, then run:
-   python3 ketaself.py
+   python3 zero_selfbot.py
 """
 
 import os
@@ -207,6 +207,8 @@ async def edit_rich_panel(event, text: str, buttons=None):
         key = "panelx" + _uuid.uuid4().hex[:12]
         html = pipe_text_to_rich_html(text)
         PANEL_RICH_CACHE[key] = (html, buttons)
+        while len(PANEL_RICH_CACHE) > 50:
+            PANEL_RICH_CACHE.pop(next(iter(PANEL_RICH_CACHE)), None)
         results = await user_client.inline_query(BOT_USERNAME, key)
         if results:
             await results[0].click(event.chat_id)
@@ -247,6 +249,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("KetaSelfUltra")
 
+# FIX(12): همه‌ی ساعت‌ها (ساعت زنده‌ی نام/بیو، زمان گزارش‌ها، تاریخ پنل) از
+# datetime.now() یعنی ساعت سرور می‌آمدند. AMI اوبونتوی AWS پیش‌فرض UTC است →
+# ساعت پروفایل ۳٫۵ ساعت عقب. حالا منطقه‌ی زمانی صریح، پیش‌فرض Asia/Tehran.
+try:
+    from zoneinfo import ZoneInfo
+    BOT_TZ = ZoneInfo(os.getenv("BOT_TZ", "Asia/Tehran"))
+except Exception:
+    BOT_TZ = None
+
+
+def _now_local() -> datetime:
+    """ساعت دیواری محلی (naive) در BOT_TZ."""
+    if BOT_TZ is None:
+        return datetime.now()
+    return datetime.now(BOT_TZ).replace(tzinfo=None)
+
 API_ID = int(os.getenv("API_ID", "12345678"))                    # From https://my.telegram.org
 API_HASH = os.getenv("API_HASH", "your_api_hash_here")           # From https://my.telegram.org
 BOT_TOKEN = os.getenv("BOT_TOKEN", "your_helper_bot_token_here") # From @BotFather
@@ -261,9 +279,14 @@ LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
 # DATA_DIR: Railway Volume mount (e.g. /data). Sessions + config + downloads
 # live under it so redeploys don't wipe them. Empty = current directory.
 DATA_DIR = Path(os.getenv("DATA_DIR", "") or ".")
-DB_PATH = DATA_DIR / "ketaself_config.json"
+DB_PATH = DATA_DIR / "zeroself_config.json"
 DOWNLOAD_DIR = DATA_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# FIX(11): کش ضدحذف در زیرپوشه‌ی خودش، تا پاک‌کن ۷ روزه فقط فایل‌های خودِ
+# کش را ببیند. قبلاً بعد از هر ری‌استارت، MESSAGE_CACHE (در حافظه) خالی
+# می‌شد و فایل‌های قبلی در downloads/ برای همیشه یتیم می‌ماندند (علت اصلی پر شدن دیسک).
+ANTIDELETE_DIR = DOWNLOAD_DIR / "antidelete"
+ANTIDELETE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Shared Gemini key pool: one env var, used by BOTH text (.ai) and voice (.tts).
 # GEMINI_API_KEYS: keys separated by comma / newline / semicolon. 1-30 keys.
@@ -314,22 +337,102 @@ def _gemini_key_index(key):
         return -1
 
 
-# Optional SOCKS5 proxy for the MTProto connection (e.g. if you are behind a
-# firewall that blocks Telegram). Leave TELEGRAM_PROXY_HOST empty for a direct
-# connection (the default). No proxy is used on Railway (RAILWAY_ENVIRONMENT
-# is set) or when NO_PROXY=1.
-_TELEGRAM_PROXY_HOST = os.getenv("TELEGRAM_PROXY_HOST", "").strip()
-_TELEGRAM_PROXY_PORT = int(os.getenv("TELEGRAM_PROXY_PORT", "0") or 0)
-_TG_PROXY = None
-if not (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1"):
-    if _TELEGRAM_PROXY_HOST and _TELEGRAM_PROXY_PORT:
-        _TG_PROXY = ("socks5", _TELEGRAM_PROXY_HOST, _TELEGRAM_PROXY_PORT)
+# FIX(04): طبقه‌بندی خطای جمینای. قبلاً:
+#  - 400 همیشه «مشکل درخواست» حساب می‌شد و کل تلاش ول می‌شد؛ ولی گوگل برای
+#    کلید نامعتبر هم 400 (API_KEY_INVALID) برمی‌گرداند → یک کلید خراب = .ai مرده.
+#  - 503/500 (overload سمت گوگل، مدل‌محور نه کلیدمحور) هر کلید را ۱۰ دقیقه
+#    کنار می‌گذاشت → یک .ai روی مدل overload شده کل استخر ۱۱ کلید را برای
+#    .ai/.tts/.stt ده دقیقه از کار می‌انداخت.
+#  - .stt روی 404 (مدل پیدا نشد) کلید را بد علامت می‌زد → همان مسمومیت استخر.
+LLM_LAST_ERROR = ""
 
-# Optional SOCKS5 proxy for yt-dlp / curl / aiohttp calls
-# (e.g. "socks5://127.0.0.1:1080"). Empty = direct connection (the default).
-HTTP_PROXY_URL = os.getenv("HTTP_PROXY_URL", "").strip()
-_HTTP_PROXY_ARGS = ["--proxy", HTTP_PROXY_URL] if HTTP_PROXY_URL else []
+
+def _gemini_error_kind(status, data) -> str:
+    """'ok' | 'key' (برو کلید بعدی) | 'server' (overload، حداکثر ۲ کلید) |
+    'model' (404، کلیدها بی‌تقصیرند) | 'request' (متن/درخواست مشکل دارد) | 'net'."""
+    if 200 <= (status or 0) < 300:
+        return "ok"
+    if not status:
+        return "net"
+    msg = ""
+    try:
+        err = (data or {}).get("error") or {}
+        msg = (str(err.get("message", "")) + " " + str(err.get("status", "")) + " "
+               + json.dumps(err.get("details", ""), ensure_ascii=False)).lower()
+    except Exception:
+        msg = ""
+    if status == 400 and ("api key" in msg or "api_key" in msg):
+        return "key"
+    if status in (401, 403, 429):
+        return "key"
+    if status >= 500:
+        return "server"
+    if status == 404:
+        return "model"
+    return "request"
+
+
+def _gemini_cooldown(status) -> int:
+    if status in (400, 401, 403):
+        return 3600      # کلید نامعتبر/بی‌دسترسی: یک ساعت کنار
+    if status == 429:
+        return 600       # سهمیه: مثل قبل ۱۰ دقیقه
+    return 30            # overload/شبکه: کوتاه، چون تقصیر کلید نیست
+
+
+def _gemini_extract_text(data):
+    """همه‌ی partهای متنی (نه فقط parts[0]) + finishReason. partهای thought رد می‌شوند."""
+    try:
+        cands = (data or {}).get("candidates") or []
+        if not cands:
+            return "", ""
+        c0 = cands[0] or {}
+        parts = ((c0.get("content") or {}).get("parts") or [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+        return text.strip(), str(c0.get("finishReason") or "")
+    except Exception:
+        return "", ""
+
+
+def _llm_configured() -> bool:
+    """FIX(05): قبلاً همه‌جا `if not LLM_API_KEY` چک می‌شد؛ با استخر
+    GEMINI_API_KEYS و بدون LLM_API_KEY (کلید رله‌ی قدیمی)، .ai/.خلاصه/.ریچ
+    می‌گفتند «کلید تنظیم نشده» در حالی که ۱۱ کلید سالم بود."""
+    if (LLM_PROVIDER or "openai").strip().lower() == "gemini":
+        return bool(GEMINI_KEYS or LLM_API_KEY)
+    return bool(LLM_API_KEY)
+
+
+def gemini_pool_health() -> Tuple[int, int]:
+    now = time.time()
+    healthy = sum(1 for k in GEMINI_KEYS if _GEMINI_BAD_UNTIL.get(k, 0) <= now)
+    return healthy, len(GEMINI_KEYS)
+
+
+# Telegram MTProto proxy: laptop (Iran) needs SOCKS on 10812; Railway has
+# direct internet, so no proxy when RAILWAY_ENVIRONMENT is set or NO_PROXY=1.
+_TG_PROXY = None if (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1") else ("socks5", "127.0.0.1", int(os.getenv("TELEGRAM_PROXY_PORT", "10812")))
 _TG_SESSION_DIR = DATA_DIR if os.getenv("DATA_DIR") else Path(".")
+
+
+def _socks_proxy_url(default_port: int = 10808) -> Optional[str]:
+    """FIX(03): پروکسی SOCKS محلی فقط روی لپ‌تاپ (ایران) وجود دارد.
+    قبلاً yt-dlp، curl (CoinGecko) و فالبک HTTP جمینای/Apify به‌صورت ثابت
+    socks5://127.0.0.1:10808 می‌زدند؛ روی AWS آن پورت بسته است، پس این
+    مسیرها همیشه Connection refused می‌گرفتند. حالا با همان قاعده‌ی
+    _TG_PROXY: اگر NO_PROXY=1 یا RAILWAY_ENVIRONMENT بود، پروکسی خاموش."""
+    if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1":
+        return None
+    try:
+        port = int(os.getenv("SOCKS_PROXY_PORT", str(default_port)))
+    except ValueError:
+        port = default_port
+    return f"socks5://127.0.0.1:{port}"
+
+
+def _ytdlp_proxy_args() -> List[str]:
+    url = _socks_proxy_url()
+    return ["--proxy", url] if url else []
 
 # /start attribution on the helper bot ("made by" + GitHub link).
 MAKER_NAME = os.getenv("MAKER_NAME", "achhlhzadh9-ctrl")
@@ -418,6 +521,27 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "bot_custom_emoji": True,     # ایموجی پریمیوم در ظاهر پنل (نیازمند یوزرنیم Fragment برای ربات)
         "emoji_map": {},              # ایموجی معمولی → document_id
         "ui_emoji": {}
+    },
+    "tts": {
+        # پریست‌های صوتی: شماره → صدای آماده جمینای + احساس پیش‌فرض + برچسب فارسی.
+        # با .settts عوض می‌شوند و در zeroself_config.json ذخیره می‌شوند.
+        "presets": {
+            "1": {"voice": "Charon", "emotion": "خنثی", "label": "راوی مرد"},
+            "2": {"voice": "Kore", "emotion": "خنثی", "label": "زن"},
+            "3": {"voice": "Puck", "emotion": "شاد", "label": "مرد جوان شاد"},
+            "4": {"voice": "Fenrir", "emotion": "هیجانی", "label": "مرد هیجانی"},
+            "5": {"voice": "Aoede", "emotion": "خنثی", "label": "زن ملایم"},
+            "6": {"voice": "Orus", "emotion": "خنثی", "label": "مرد محکم"},
+            "7": {"voice": "Leda", "emotion": "خنثی", "label": "زن جوان"},
+            "8": {"voice": "Algenib", "emotion": "خنثی", "label": "مرد خش‌دار"},
+            "9": {"voice": "Laomedeia", "emotion": "شاد", "label": "زن پرانرژی"},
+            "10": {"voice": "Sulafat", "emotion": "خنثی", "label": "مرد گرم"}
+        },
+        # ویس‌های نام‌دار: نام → صدای آماده + احساس + برچسب.
+        # با .makevoice ساخته می‌شوند و با .tts نام متن استفاده می‌شوند.
+        "custom": {
+            "هایمیا": {"voice": "Leda", "emotion": "بامزه", "label": "هایمیا سنپای"}
+        }
     }
 }
 
@@ -465,19 +589,35 @@ class ConfigManager:
 
 db = ConfigManager(DB_PATH)
 
-# Sessions: on hosted deploys (Railway / Docker) supply StringSession strings
-# via SESSION_STRING / HELPER_SESSION_STRING (see setup_session.py) — no file
-# upload needed. Without them, local .session files under DATA_DIR are used.
+# Sessions: on Railway supply StringSession strings via SESSION_STRING /
+# HELPER_SESSION_STRING — no session-file upload needed. Without them, local
+# .session files under DATA_DIR are used (laptop behaviour).
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
+# FIX(10): Telethon پیش‌فرض retry_delay=1 ثانیه بدون backoff دارد؛ با اینترنت
+# قطع (DNS فوری خطا می‌دهد) دو کلاینت پشت هم تلاش می‌کردند و بعد از تمام شدن
+# retryها پروسه می‌مرد، systemd بعد از ۳۰ ثانیه دوباره کل استارت (get_dialogs و...)
+# را تکرار می‌کرد. حالا تأخیر داخلی ۵ ثانیه و بالای آن supervisor با backoff نمایی.
+_TG_CLIENT_KW = dict(
+    connection_retries=_env_int("TG_CONNECTION_RETRIES", 5),
+    retry_delay=_env_int("TG_RETRY_DELAY", 5),
+    auto_reconnect=True,
+)
 
 
 def _make_client(session_name: str, session_string: str) -> TelegramClient:
     if session_string:
-        return TelegramClient(StringSession(session_string), API_ID, API_HASH, proxy=_TG_PROXY)
-    return TelegramClient(str(_TG_SESSION_DIR / session_name), API_ID, API_HASH, proxy=_TG_PROXY)
+        return TelegramClient(StringSession(session_string), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
+    return TelegramClient(str(_TG_SESSION_DIR / session_name), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
 
 
-user_client = _make_client("ketaself_user", os.getenv("SESSION_STRING", "").strip())
-bot_client = _make_client("ketaself_helper", os.getenv("HELPER_SESSION_STRING", "").strip())
+user_client = _make_client("zeroself_user", os.getenv("SESSION_STRING", "").strip())
+bot_client = _make_client("zeroself_helper", os.getenv("HELPER_SESSION_STRING", "").strip())
 # Rich HTML (bold, code, quotes, spoilers, custom emoji) is the default for both clients.
 # Individual calls can still pass formatting_entities for Telegram-native entities.
 user_client.parse_mode = ZHTML
@@ -488,6 +628,16 @@ BOT_USERNAME: Optional[str] = None
 
 # Runtime Caches
 SECRETARY_MEMORY: Dict[int, float] = {}
+# FIX(13): only_when_offline در پنل بود ولی هیچ‌جا خوانده نمی‌شد (دکمه‌ی بی‌اثر).
+# «آفلاین» = مالک در SECRETARY_ONLINE_WINDOW ثانیه‌ی اخیر هیچ پیامی نفرستاده.
+LAST_OUTGOING_TS = 0.0
+SECRETARY_ONLINE_WINDOW = 300
+
+
+def _owner_recently_active() -> bool:
+    if not db.data["secretary"].get("only_when_offline"):
+        return False
+    return time.time() - LAST_OUTGOING_TS < SECRETARY_ONLINE_WINDOW
 SPAM_TRACKER: Dict[int, List[float]] = {}
 MESSAGE_CACHE: Dict[Tuple[int, int], Dict[str, Any]] = {}
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(1)
@@ -566,15 +716,15 @@ PERSIAN_KEYBOARD_LAYOUT = str.maketrans(
 )
 
 def format_clock() -> str:
-    now_str = datetime.now().strftime("%H:%M")
+    now_str = _now_local().strftime("%H:%M")
     style = db.data["profile"].get("font_style", "bold_serif")
     mapper = FONT_MAPS.get(style, FONT_MAPS["bold_serif"])
     return now_str.translate(mapper)
 
 def get_jalali_date() -> str:
     if HAS_JDATETIME:
-        return jdatetime.datetime.now().strftime("%Y/%m/%d")
-    return datetime.now().strftime("%Y-%m-%d")
+        return jdatetime.datetime.fromgregorian(datetime=_now_local()).strftime("%Y/%m/%d")
+    return _now_local().strftime("%Y-%m-%d")
 
 def get_uptime() -> str:
     seconds = int(time.time() - START_TIME)
@@ -711,6 +861,18 @@ def build_main_panel_rich():
     return "<h2>🪐 پنل اصلی کتاسلف</h2>" + chr(10) + "<p>بخشی که می‌خوای رو انتخاب کن:</p>" + chr(10) + rich_table(["بخش", "توضیح"], rows)
 
 
+def _btn_data(btn):
+    """FIX(13): داده‌ی callback یک دکمه، صرف‌نظر از شکل شیء Telethon.
+    colorize_buttons از btn.type.data می‌خواند و build_sub_panel از btn.data؛
+    هر دو نمی‌توانستند هم‌زمان درست باشند (یکی همیشه بی‌اثر بود: یا رنگ‌ها
+    اعمال نمی‌شد یا دکمه‌ی تکراری «بازگشت» کنار «خانه» می‌ماند)."""
+    for obj in (btn, getattr(btn, "type", None), getattr(btn, "button", None)):
+        d = getattr(obj, "data", None) if obj is not None else None
+        if isinstance(d, (bytes, bytearray)):
+            return bytes(d)
+    return None
+
+
 def colorize_buttons(buttons):
     """Give every panel button a Telethon 1.45 style color.
 
@@ -726,9 +888,8 @@ def colorize_buttons(buttons):
         new_row = []
         for btn in row:
             try:
-                btype = getattr(btn, "type", None)
-                data = getattr(btype, "data", None)
-                if not isinstance(data, (bytes, bytearray)):
+                data = _btn_data(btn)
+                if data is None:
                     new_row.append(btn)
                     continue
                 text = getattr(btn, "text", "") or ""
@@ -740,12 +901,17 @@ def colorize_buttons(buttons):
                 elif "🟢 روشن" in text:
                     style = "success"
                 elif "🔴 خاموش" in text:
-                    style = "danger"
+                    # FIX(13): قرمز فقط برای کارهای مخرب (بستن/پاک کردن). کلید خاموش
+                    # قبلاً هم‌رنگ «پاکسازی لیست» بود و کاربر نمی‌فهمید کدام خطرناک است.
+                    style = None
                 elif text.startswith("🔘"):
                     style = "success"
                 else:
                     style = "primary"
-                new_row.append(Button.inline(text, bytes(data), style=style))
+                if style:
+                    new_row.append(Button.inline(text, bytes(data), style=style))
+                else:
+                    new_row.append(Button.inline(text, bytes(data)))
             except Exception:
                 new_row.append(btn)
         out.append(new_row)
@@ -775,14 +941,37 @@ def build_sub_panel(section: str) -> Tuple[str, list]:
     text = tabularize_panel_text(text)
     icon, title = SECTION_TITLES.get(section, ("◈", section))
     header = f"{pe('🪐')} <b>KetaSelf</b> › {pe(icon)} <b>{title}</b>\n"
-    text = header + "\n" + text + f"\n\n<i>🕐 {datetime.now().strftime('%H:%M:%S')}  ·  v4.2</i>"
+    text = header + "\n" + text + f"\n\n<i>🕐 {_now_local().strftime('%H:%M:%S')}  ·  v4.2</i>"
     nav = [Button.inline("🏠 خانه", b"menu:main"),
            Button.inline("🔄", f"menu:{section}".encode()),
            Button.inline("✖️ بستن", b"menu:close")]
     clean = [row for row in buttons
-             if not (len(row) == 1 and getattr(row[0], "data", None) == b"menu:main")]
+             if not (len(row) == 1 and _btn_data(row[0]) == b"menu:main")]
     clean.append(nav)
     return text, colorize_buttons(clean)
+
+
+def _system_diag_text() -> str:
+    import shutil as _sh
+    try:
+        du = _sh.disk_usage(str(DATA_DIR))
+        disk = f"{du.used * 100 // max(du.total, 1)}٪ پر · {du.free / 1024 ** 3:.1f} گیگ خالی"
+    except Exception:
+        disk = "نامشخص"
+    healthy, total = gemini_pool_health()
+    deep = (os.getenv("LLM_MODEL_DEEP", "") or "").strip() or "خاموش"
+    apify = ("تنظیم شده" if APIFY_TOKEN else "تنظیم نشده") + (f" · آخرین خطا: {APIFY_LAST_ERROR}" if APIFY_LAST_ERROR else "")
+    flood = f"{_NOTIFY_SKIPPED} گزارش رد شد" if _NOTIFY_SKIPPED else "بدون مشکل"
+    return (
+        "<blockquote>"
+        f"💽 <b>دیسک:</b> <code>{esc(disk)}</code>\n"
+        f"🔑 <b>کلیدهای جمینای سالم:</b> <code>{healthy} از {total}</code>\n"
+        f"🧠 <b>مدل .ai:</b> <code>{esc(LLM_MODEL or '-')}</code> · عمیق: <code>{esc(deep)}</code>\n"
+        f"🔎 <b>جستجو (Apify):</b> {esc(apify)}\n"
+        f"🛡 <b>گزارش ضدحذف:</b> {esc(flood)}\n"
+        f"🕰 <b>منطقه‌ی زمانی:</b> <code>{esc(os.getenv('BOT_TZ', 'Asia/Tehran'))}</code>"
+        "</blockquote>"
+    )
 
 
 def _build_sub_panel_raw(section: str) -> Tuple[str, list]:
@@ -795,7 +984,7 @@ def _build_sub_panel_raw(section: str) -> Tuple[str, list]:
             "<blockquote>"
             f"🏷 <b>نام پایه:</b> <code>{esc(prof['base_name'] or 'تنظیم نشده')}</code>\n"
             f"📝 <b>بیو پایه:</b> <code>{esc(prof['base_bio'] or 'تنظیم نشده')}</code>\n"
-            f"🎭 <b>اکشن چت:</b> <code>{prof['fake_action']}</code> | <b>فونت:</b> <code>{prof['font_style']}</code>"
+            f"🎭 <b>اکشن چت:</b> <code>{prof['fake_action']}</code> (فعلاً فقط ذخیره می‌شود، اجرا نمی‌شود) | <b>فونت:</b> <code>{prof['font_style']}</code>"
             "</blockquote>\n"
             "<blockquote expandable>"
             "💡 <b>دستورات خطی مرتبط:</b>\n"
@@ -878,7 +1067,7 @@ def _build_sub_panel_raw(section: str) -> Tuple[str, list]:
         )
         buttons = [
             [Button.inline(f"وضعیت منشی خودکار: {badge(sec['enabled'])}", b"toggle:secretary:enabled")],
-            [Button.inline(f"فقط در زمان آفلاین بودن: {badge(sec['only_when_offline'])}", b"toggle:secretary:only_when_offline")],
+            [Button.inline(f"فقط وقتی ۵ دقیقه پیامی نفرستاده‌ام: {badge(sec['only_when_offline'])}", b"toggle:secretary:only_when_offline")],
             [
                 Button.inline("⏱ ۱۵ دقیقه", b"seccd:900"),
                 Button.inline("⏱ ۳۰ دقیقه", b"seccd:1800"),
@@ -1116,7 +1305,7 @@ def _build_sub_panel_raw(section: str) -> Tuple[str, list]:
 <b>📊 سیستم:</b> آپتایم، تعداد پیام‌های کش‌شده و نسخه‌ی بات.
 
 <b>🎵 موزیک:</b> <code>{p}music اسم آهنگ</code> جستجوی کامل mp3، یا <code>{p}music لینک</code>.
-<b>🧠 هوش مصنوعی:</b> <code>{p}ai سوال</code> پاسخ با سرچ وب، ریپلای با <code>{p}ai خلاصه کن</code> خلاصه پیام، <code>{p}ai واقعی؟</code> راستی‌آزمایی و <code>{p}ai ریچ کن</code> ریچ پیام، <code>{p}rich</code> هم همین کار را می‌کند، <code>{p}tts</code> صوت با احساس و صدای زن/مرد (متن خودت یا پیام ریپلای‌شده).
+<b>🧠 هوش مصنوعی:</b> <code>{p}ai سوال</code> پاسخ با سرچ وب، ریپلای با <code>{p}ai خلاصه کن</code> خلاصه پیام، <code>{p}ai واقعی؟</code> راستی‌آزمایی و <code>{p}ai ریچ کن</code> ریچ پیام، <code>{p}rich</code> هم همین کار را می‌کند، <code>{p}tts</code> صوت با احساس و صدای آماده جمینای (زن/مرد یا نام انگلیسی صدا، مثل Puck)؛ پریست‌ها با <code>{p}tts1</code> تا <code>{p}tts10</code>، تعریف با <code>{p}settts</code>، لیست با <code>{p}ttslist</code> و <code>{p}voices</code>، ویس نام‌دار با <code>{p}makevoice نام صدا احساس برچسب</code> (استفاده: <code>{p}tts نام متن</code>). ویس کلونینگ ندارد — نمونه صوتی نمی‌گیرد، فقط صداهای آماده جمینای.
 
 <b>دستورهای پایه:</b> <code>{p}panel</code> پنل، <code>{p}queue</code> صف دانلود، <code>{p}cancel</code> لغو، <code>{p}status</code> وضعیت، <code>{p}quality 720</code> کیفیت."""
         buttons = [[Button.inline("🚀 دریافت لینک", b"menu:social_dl")]]
@@ -1163,7 +1352,10 @@ def _build_sub_panel_raw(section: str) -> Tuple[str, list]:
             f"📦 <b>پیام‌های کش شده در حافظه:</b> <code>{len(MESSAGE_CACHE)}</code> پیام\n"
             f"📅 <b>تاریخ سرور:</b> <code>{get_jalali_date()}</code>\n"
             "🔓 <b>اعتبار لایسنس:</b> <code>دائمی و بدون محدودیت</code>"
-            "</blockquote>"
+            "</blockquote>\n"
+            # FIX(13): عیب‌یابی واقعی به‌جای فقط آپتایم: وقتی بات «خنگول» می‌شود
+            # از همین‌جا معلوم است کلیدها، جستجو یا دیسک مشکل دارند.
+            + _system_diag_text()
         )
         buttons = [[Button.inline("🔙 بازگشت به پنل اصلی", b"menu:main")]]
 
@@ -1184,6 +1376,26 @@ REACT_MAP = {
 }
 
 FONT_CYCLE = ["bold_serif", "mono", "double", "script", "normal"]
+
+_PANEL_CONFIRM_ACTIONS = {
+    "auto:clear": "پاک کردن لیست چت‌های پیام خودکار",
+    "fun:clearenemies": "پاک کردن لیست دشمنان",
+    "fun:clearfriends": "پاک کردن لیست دوستان",
+    "dlt:clearwatch": "پاک کردن لیست رصد",
+}
+_PANEL_PENDING: Dict[str, float] = {}
+_TOGGLE_LABELS = {
+    "time_name": "ساعت نام", "time_bio": "ساعت بیو", "online_mode": "آنلاین دائمی",
+    "save_timed_media": "سیو مدیای زماندار", "anti_delete_pv": "آنتی‌دلیت پی‌وی",
+    "anti_edit_pv": "گزارش ویرایش", "anti_delete_groups": "آنتی‌دلیت گروه‌ها",
+    "secretary:enabled": "منشی خودکار", "auto_msg:enabled": "ارسال دوره‌ای",
+    "enabled": "روشن/خاموش این بخش", "only_when_offline": "فقط وقتی پیامی نفرستاده‌ام",
+    "anti_scam_save": "رادار اسکم", "pv_lock": "قفل پی‌وی", "anti_spam_pv": "ضد اسپم پی‌وی",
+    "auto_link": "دانلود خودکار لینک", "clean_trace": "پاکسازی چت ربات",
+    "use_custom_emoji": "جایگزینی خودکار ایموجی", "bot_custom_emoji": "ایموجی در پنل",
+    "auto_react_pv": "ری‌اکشن خودکار پی‌وی", "enemy_mode": "پاسخ به دشمن",
+    "typing_effect": "افکت تایپ",
+}
 
 
 @bot_client.on(events.NewMessage(pattern=r"^/start(\s|$)"))
@@ -1312,6 +1524,15 @@ async def callback_query_handler(event: events.CallbackQuery.Event):
     data = event.data.decode("utf-8", errors="ignore")
 
     try:
+        # FIX(13): پاک کردن لیست‌ها با یک لمس اشتباهی برگشت‌ناپذیر بود؛ حالا دو لمس.
+        if data in _PANEL_CONFIRM_ACTIONS:
+            now_c = time.time()
+            if _PANEL_PENDING.get(data, 0) < now_c:
+                _PANEL_PENDING[data] = now_c + 8
+                await event.answer(f"⚠️ {_PANEL_CONFIRM_ACTIONS[data]} برگشت ندارد. برای تأیید تا ۸ ثانیه دیگر دوباره بزن.", alert=False)
+                return
+            _PANEL_PENDING.pop(data, None)
+
         if data == "menu:close":
             await edit_rich_panel(
                 event,
@@ -1334,7 +1555,7 @@ async def callback_query_handler(event: events.CallbackQuery.Event):
         if data.startswith("toggle:"):
             _, section, key = data.split(":")
             new_state = db.toggle(section, key)
-            await event.answer(f"وضعیت به {'🟢 روشن' if new_state else '🔴 خاموش'} تغییر کرد")
+            await event.answer(f"«{_TOGGLE_LABELS.get(f'{section}:{key}', _TOGGLE_LABELS.get(key, key))}» {'🟢 روشن شد' if new_state else '🔴 خاموش شد'}")
             text, buttons = build_sub_panel(section)
             await edit_rich_panel(event, text, buttons)
             return
@@ -1467,9 +1688,18 @@ async def callback_query_handler(event: events.CallbackQuery.Event):
             return
 
     except MessageNotModifiedError:
-        pass
+        try:
+            await event.answer()
+        except Exception:
+            pass
     except Exception as e:
         logger.error(f"Callback error: {e}")
+        # FIX(02): بدون answer، دکمه تا ~۱۵ ثانیه روی حالت «در حال بارگذاری»
+        # می‌ماند و کاربر فکر می‌کند پنل هنگ کرده.
+        try:
+            await event.answer(f"⚠️ این دکمه کار نکرد: {type(e).__name__}. دوباره بزن یا پنل را تازه کن.", alert=True)
+        except Exception:
+            pass
 
 
 # ==============================================================================
@@ -1512,17 +1742,21 @@ async def save_media_to_saved_messages(msg: types.Message, reason: str = "سیو
             "<blockquote>"
             f"👤 <b>فرستنده:</b> <a href='tg://user?id={sender_id}'>{esc(sender_name)}</a> (<code>{sender_id}</code>)\n"
             f"🔗 <b>یوزرنیم:</b> {esc(username)}\n"
-            f"📅 <b>زمان ثبت:</b> <code>{get_jalali_date()} - {datetime.now().strftime('%H:%M:%S')}</code>"
+            f"📅 <b>زمان ثبت:</b> <code>{get_jalali_date()} - {_now_local().strftime('%H:%M:%S')}</code>"
             "</blockquote>"
         )
         if msg.raw_text:
             caption += f"\n📝 <b>کپشن:</b> <code>{esc(msg.raw_text)}</code>"
 
-        await user_client.send_file("me", file_path, caption=caption, parse_mode=ZHTML)
         try:
-            os.remove(file_path)
-        except OSError:
-            pass
+            await user_client.send_file("me", file_path, caption=caption, parse_mode=ZHTML)
+        finally:
+            # FIX(11): قبلاً اگر send_file خطا می‌داد فایل در downloads/ می‌ماند.
+            try:
+                os.remove(file_path)
+                logger.info("save_media: deleted %s after send", file_path)
+            except OSError:
+                pass
     except Exception as e:
         logger.error(f"Error saving media: {e}")
 
@@ -2102,18 +2336,13 @@ async def search_music_list(query: str, n: int = 5):
     ytdlp = Path(sys.executable).parent / "yt-dlp"
     cmdline = [
         str(ytdlp) if ytdlp.exists() else "yt-dlp",
-        "--ignore-config", *_HTTP_PROXY_ARGS,
+        "--ignore-config", *_ytdlp_proxy_args(),
         "--flat-playlist", "--no-warnings",
         "--print", "%(id)s	%(title)s	%(duration_string)s	%(duration)s",
         f"ytsearch{n + 4}:{query}",
     ]
-    _node_env = os.getenv("NODE_PATH", "").strip()
-    node = Path(_node_env) if _node_env else None
-    if node is None:
-        import shutil
-        _which_node = shutil.which("node")
-        node = Path(_which_node) if _which_node else None
-    if node is not None and node.exists():
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     proc = await asyncio.create_subprocess_exec(
         *cmdline, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -2151,18 +2380,13 @@ async def download_music_file(query_or_url: str):
     ytdlp = Path(sys.executable).parent / "yt-dlp"
     cmdline = [
         str(ytdlp) if ytdlp.exists() else "yt-dlp",
-        "--ignore-config", *_HTTP_PROXY_ARGS,
+        "--ignore-config", *_ytdlp_proxy_args(),
         "--no-playlist", "-f", "bestaudio/best",
         "--extract-audio", "--audio-format", "mp3", "--audio-quality", "192K",
         "--no-warnings", "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    _node_env = os.getenv("NODE_PATH", "").strip()
-    node = Path(_node_env) if _node_env else None
-    if node is None:
-        import shutil
-        _which_node = shutil.which("node")
-        node = Path(_which_node) if _which_node else None
-    if node is not None and node.exists():
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     if query_or_url.startswith("http"):
         cmdline.append(query_or_url)
@@ -2171,16 +2395,22 @@ async def download_music_file(query_or_url: str):
     proc = await asyncio.create_subprocess_exec(
         *cmdline, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
+    import shutil
+    # FIX(11): مسیرهای شکست قبلاً فایل‌های نیمه‌کاره (.part/.webm) را در
+    # downloads/music می‌گذاشتند.
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=600)
     except asyncio.TimeoutError:
         proc.kill()
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, "مهلت دانلود (۱۰ دقیقه) تمام شد."
     if proc.returncode != 0:
         tail = (err or out).decode(errors="replace")[-600:]
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, tail or "خطای ناشناخته‌ی yt-dlp"
     mp3s = sorted(tmpdir.glob("*.mp3"), key=lambda x: x.stat().st_size, reverse=True)
     if not mp3s:
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return None, "فایل mp3 ساخته نشد."
     return mp3s[0], mp3s[0].stem
 
@@ -2196,18 +2426,13 @@ async def download_youtube_video(link: str):
     ytdlp = Path(sys.executable).parent / "yt-dlp"
     cmdline = [
         str(ytdlp) if ytdlp.exists() else "yt-dlp",
-        "--ignore-config", *_HTTP_PROXY_ARGS,
+        "--ignore-config", *_ytdlp_proxy_args(),
         "--no-playlist", "-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
         "--merge-output-format", "mp4", "--no-warnings",
         "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    _node_env = os.getenv("NODE_PATH", "").strip()
-    node = Path(_node_env) if _node_env else None
-    if node is None:
-        import shutil
-        _which_node = shutil.which("node")
-        node = Path(_which_node) if _which_node else None
-    if node is not None and node.exists():
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     cmdline.append(link)
     proc = await asyncio.create_subprocess_exec(
@@ -2400,18 +2625,13 @@ async def get_link_song_query(url: str):
     ytdlp = Path(sys.executable).parent / "yt-dlp"
     cmdline = [
         str(ytdlp) if ytdlp.exists() else "yt-dlp",
-        "--ignore-config", *_HTTP_PROXY_ARGS,
+        "--ignore-config", *_ytdlp_proxy_args(),
         "--no-playlist", "--no-warnings",
         "--print", "%(track)s", "--print", "%(artist)s", "--print", "%(title)s",
         url,
     ]
-    _node_env = os.getenv("NODE_PATH", "").strip()
-    node = Path(_node_env) if _node_env else None
-    if node is None:
-        import shutil
-        _which_node = shutil.which("node")
-        node = Path(_which_node) if _which_node else None
-    if node is not None and node.exists():
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -2559,8 +2779,8 @@ def fa_pct(chg):
 async def fetch_json_curl(url: str, proxy: bool = False):
     """Fetch JSON with curl (proxy for foreign APIs, direct for Iranian APIs)."""
     cmdline = ["curl", "-s", "--max-time", "25", "-A", "Mozilla/5.0"]
-    if proxy:
-        cmdline += _HTTP_PROXY_ARGS
+    if proxy and _socks_proxy_url():
+        cmdline += ["--proxy", _socks_proxy_url()]
     cmdline.append(url)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -2698,7 +2918,14 @@ async def deliver_inline_rich(event, key, title, rich_html, plain_lines):
     Falls back to a plain message in the same chat if inline/Rich fails."""
     global INLINE_RICH_CACHE
     plain = chr(10).join(plain_lines)
+    if len(plain) > 4000:
+        # FIX(14): فالبک ساده بالای ۴۰۹۶ کاراکتر MessageTooLong می‌داد و چون
+        # پیام دستور قبلاً پاک شده بود، کاربر هیچ چیزی نمی‌دید.
+        cut = plain.rfind(chr(10), 0, 3900)
+        plain = plain[: cut if cut > 0 else 3900] + chr(10) + "…"
     INLINE_RICH_CACHE[key] = {"html": rich_html, "plain": plain, "title": title}
+    while len(INLINE_RICH_CACHE) > 100:  # FIX(14): کش بی‌سقف = نشت حافظه
+        INLINE_RICH_CACHE.pop(next(iter(INLINE_RICH_CACHE)), None)
     try:
         await event.delete()
         results = await user_client.inline_query(BOT_USERNAME, key)
@@ -2720,6 +2947,9 @@ def rich_table(header, rows):
     return chr(10).join(out)
 
 
+# FIX(01): EMOJI جایی تعریف نشده بود؛ `.price btc` و رفرش اینلاین قیمت
+# با NameError می‌مردند (پیش‌فرض dict.get قبل از فراخوانی ارزیابی می‌شود).
+EMOJI = "💰"
 PRICE_ICONS = {"btc": "🪙", "eth": "💎", "sol": "☀️", "bnb": "🟡", "xrp": "🔷", "doge": "🐶", "trx": "🔺", "ada": "🅰️", "usdt": "💵"}
 IR_ICONS = {
     "price_dollar_rl": "💵", "price_eur": "💶", "price_gbp": "💷",
@@ -2736,7 +2966,15 @@ async def _aiohttp_json(method, url, headers, payload=None, timeout=120):
     import aiohttp
 
     async def _once(proxy_connector=None):
-        async with aiohttp.ClientSession(connector=proxy_connector, timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+        connector = proxy_connector
+        if connector is None:
+            # AWS EC2 has no IPv6 egress: aiohttp tries a host's AAAA record
+            # first and hangs until timeout (Google APIs publish AAAA; Apify
+            # is IPv4-only and unaffected). Force IPv4 for direct calls.
+            import socket
+
+            connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=timeout)) as session:
             if method == "POST":
                 async with session.post(url, headers=headers, json=payload) as resp:
                     try:
@@ -2760,23 +2998,29 @@ async def _aiohttp_json(method, url, headers, payload=None, timeout=120):
                             data = None
                     return resp.status, data
 
+    # FIX(03): قبلاً روی هر جواب غیر 2xx (مثلاً 429 یا 401) سراغ پروکسی
+    # 10808 می‌رفت؛ روی AWS آن پروکسی نیست، پس نتیجه همیشه (0, None) می‌شد
+    # و وضعیت واقعی (429 = کلید بعدی، 401 = توکن مرده) گم می‌شد. چرخش
+    # کلید جمینای و تشخیص خطای Apify عملاً کار نمی‌کرد.
+    direct_status, direct_data = 0, None
     try:
-        status, data = await _once()
-        if 200 <= status < 300 and data is not None:
-            return status, data
-        logger.info("ai http direct failed (%s), trying proxy", status)
+        direct_status, direct_data = await _once()
+        if 200 <= direct_status < 300 and direct_data is not None:
+            return direct_status, direct_data
     except Exception as e:
-        logger.info("ai http direct error (%s), trying proxy", type(e).__name__)
-    if not HTTP_PROXY_URL:
-        return 0, None
+        logger.info("ai http direct error (%s)", type(e).__name__)
+    proxy_url = _socks_proxy_url()
+    if not proxy_url:
+        return direct_status, direct_data
+    logger.info("ai http direct failed (%s), trying proxy", direct_status)
     try:
         from aiohttp_socks import ProxyConnector
 
-        connector = ProxyConnector.from_url(HTTP_PROXY_URL)
+        connector = ProxyConnector.from_url(proxy_url)
         return await _once(connector)
     except Exception as e:
         logger.info("ai http proxy error (%s)", type(e).__name__)
-        return 0, None
+        return direct_status, direct_data
 
 
 AI_EMOJI_MAP = {
@@ -3083,7 +3327,7 @@ def replace_plain_emojis_with_premium(html_text):
 async def handle_reply_rich(event, reply_text):
     """AI Rich conversion for a message, shared by .ai rich and .rich. Returns True when handled."""
     import uuid
-    if not LLM_API_KEY:
+    if not _llm_configured():
         await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
         return True
     await event.edit("در حال ریچ کردن پیام...", parse_mode=ZHTML)
@@ -3164,6 +3408,11 @@ TTS_EMOTIONS = {
     "خنثی": ("", "خنثی"),
     "neutral": ("", "خنثی"),
 }
+# صداهای آماده جمینای (Gemini TTS) — فقط همین نام‌ها قابل انتخاب‌اند.
+# ویس کلونینگ ندارد: API جمینای نمونه صوتی / embedding گوینده نمی‌گیرد و
+# فقط یک نام صدای آماده در speech_config قبول می‌کند. پس «صدای سفارشی»
+# یعنی ترکیب یک صدای آماده + احساس + برچسب فارسی، که با .settts به‌عنوان
+# پریست ۱ تا ۱۰ ذخیره می‌شود (نه کلون صدای واقعی یک شخص).
 TTS_VOICES = {
     "زن": ("Kore", "زن"),
     "female": ("Kore", "زن"),
@@ -3171,30 +3420,121 @@ TTS_VOICES = {
     "مرد": ("Charon", "مرد"),
     "male": ("Charon", "مرد"),
     "man": ("Charon", "مرد"),
+    # زن — صداهای آماده جمینای
+    "aoede": ("Aoede", "زن ملایم"),
+    "autonoe": ("Autonoe", "زن شاداب"),
+    "callirrhoe": ("Callirrhoe", "زن راحت"),
+    "despina": ("Despina", "زن نرم"),
+    "erinome": ("Erinome", "زن واضح"),
+    "gacrux": ("Gacrux", "زن پخته"),
+    "kore": ("Kore", "زن"),
+    "laomedeia": ("Laomedeia", "زن پرانرژی"),
+    "leda": ("Leda", "زن جوان"),
+    "pulcherrima": ("Pulcherrima", "زن رک"),
+    "vindemiatrix": ("Vindemiatrix", "زن ملایم"),
+    "zephyr": ("Zephyr", "زن روشن"),
+    # مرد — صداهای آماده جمینای
+    "achird": ("Achird", "مرد دوستانه"),
+    "algenib": ("Algenib", "مرد خش‌دار"),
+    "algieba": ("Algieba", "مرد نرم"),
+    "alnilam": ("Alnilam", "مرد محکم"),
+    "charon": ("Charon", "مرد"),
+    "enceladus": ("Enceladus", "مرد نفس‌دار"),
+    "fenrir": ("Fenrir", "مرد هیجانی"),
+    "iapetus": ("Iapetus", "مرد واضح"),
+    "orus": ("Orus", "مرد محکم"),
+    "puck": ("Puck", "مرد جوان بازیگوش"),
+    "rasalgethi": ("Rasalgethi", "مرد آموزنده"),
+    "sadachbia": ("Sadachbia", "مرد سرزنده"),
+    "sadaltager": ("Sadaltager", "مرد دانا"),
+    "schedar": ("Schedar", "مرد آرام"),
+    "sulafat": ("Sulafat", "مرد گرم"),
+    "umbriel": ("Umbriel", "مرد راحت"),
+    "zubenelgenubi": ("Zubenelgenubi", "مرد بم"),
 }
+
+
+def _tts_preset(num):
+    """یک پریست ذخیره‌شده (۱ تا ۳) را برگردان؛ اگر نبود، پیش‌فرض Charon."""
+    presets = db.data.get("tts", {}).get("presets", {}) or {}
+    pr = presets.get(str(num)) or {}
+    return {
+        "voice": pr.get("voice") or "Charon",
+        "emotion": pr.get("emotion") or "خنثی",
+        "label": pr.get("label") or "",
+    }
+
+
+def _tts_custom(name):
+    """یک ویس نام‌دار (ساخته‌شده با .makevoice) را برگردان؛ اگر نبود None."""
+    custom = db.data.get("tts", {}).get("custom", {}) or {}
+    pr = custom.get(name) or custom.get(name.lower())
+    if not pr:
+        return None
+    return {
+        "voice": pr.get("voice") or "Charon",
+        "emotion": pr.get("emotion") or "خنثی",
+        "label": pr.get("label") or name,
+    }
+
+
+def _tts_voice_fa(voice):
+    """برچسب فارسی یک صدای آماده، یا خود نام صدا."""
+    for _code, _fa in TTS_VOICES.values():
+        if _code == voice:
+            return _fa
+    return voice
 TTS_MODEL = "gemini-3.8-flash-tts"
-# Optional chat (channel / group / user id) where .tts results are also copied.
-# Empty / 0 = disabled: results are only sent where the command ran.
-TTS_COPY_CHAT_ID = int(os.getenv("TTS_COPY_CHAT_ID", "0") or 0)
+TTS_COPY_CHAT_ID = -1003549991503
 TTS_MAX_CHARS = 2000
 
 
-async def gemini_tts_ogg(speak_text, style, voice="Charon"):
-    import base64
+def _tts_key_order(keys):
+    """FIX(08): کلیدهای سالم اول (به ترتیب round-robin مشترک)، کلیدهای در
+    استراحت آخر. قبلاً همیشه از کلید #۱ شروع می‌کرد و cooldown را نادیده می‌گرفت."""
+    global _GEMINI_NEXT_IDX
+    if not keys:
+        return []
+    now = time.time()
+    start = _GEMINI_NEXT_IDX % len(keys)
+    _GEMINI_NEXT_IDX += 1
+    rotated = keys[start:] + keys[:start]
+    healthy = [k for k in rotated if _GEMINI_BAD_UNTIL.get(k, 0) <= now]
+    cooling = [k for k in rotated if _GEMINI_BAD_UNTIL.get(k, 0) > now]
+    return healthy + cooling
+
+
+def _tts_ffmpeg_to_ogg(wav_path, ogg_path):
     import subprocess
+    return subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "64k", str(ogg_path)],
+        capture_output=True, text=True, timeout=120,
+    )
+
+
+async def gemini_tts_ogg(speak_text, style, voice="Charon", progress=None):
+    """FIX(08): failover واقعی بین کلیدها.
+    - هر کلید مهلت خودش را دارد (TTS_KEY_TIMEOUT، پیش‌فرض بر اساس طول متن ۳۰ تا ۹۰ ثانیه)
+      و کل تلاش سقف دارد (TTS_TOTAL_BUDGET، پیش‌فرض ۱۸۰ ثانیه)؛ تایم‌اوت = کلید بعدی.
+    - 400 با «API key» = کلید خراب → کلید بعدی (قبلاً کل کار ول می‌شد).
+    - 5xx/شبکه حداکثر ۳ بار پشت هم؛ بعد پیام روشن.
+    - ffmpeg در thread جدا (قبلاً کل حلقه‌ی رویداد بات را قفل می‌کرد).
+    - progress(i, n, reason) اختیاری برای به‌روزرسانی پیام وضعیت.
+    """
+    import base64
+    import shutil
     import uuid
     import wave
 
     import aiohttp
-    from aiohttp_socks import ProxyConnector
 
-    # Shared pool first (GEMINI_API_KEYS env, 1-30 keys); optional fallback is
-    # a local file with one key per line (GEMINI_KEYS_FILE), then LLM_API_KEY.
+    # Shared pool first (GEMINI_API_KEYS env, 1-30 keys); laptop fallback is
+    # the Desktop file, then the single LLM_API_KEY.
     keys = list(GEMINI_KEYS)
-    _keys_file = os.getenv("GEMINI_KEYS_FILE", "").strip()
-    if not keys and _keys_file:
+    if not keys:
+        keys_path = Path.home() / "Desktop" / "gemini-keys.txt"
         try:
-            keys = [ln.strip() for ln in Path(_keys_file).expanduser().read_text().splitlines() if ln.strip()]
+            keys = [ln.strip() for ln in keys_path.read_text().splitlines() if ln.strip()]
         except Exception:
             keys = []
     if not keys and LLM_API_KEY:
@@ -3214,63 +3554,222 @@ async def gemini_tts_ogg(speak_text, style, voice="Charon"):
         "response_format": {"type": "audio"},
         "generation_config": {"speech_config": [{"voice": voice}]},
     }
-    # Direct by default; set HTTP_PROXY_URL to route the TTS calls via a proxy.
-    _proxy_urls = (HTTP_PROXY_URL,) if HTTP_PROXY_URL else (None,)
+    try:
+        per_key = float(os.getenv("TTS_KEY_TIMEOUT", "") or min(90.0, 30.0 + len(speak_text) / 25.0))
+        budget = float(os.getenv("TTS_TOTAL_BUDGET", "180") or 180)
+    except ValueError:
+        per_key, budget = 45.0, 180.0
+    deadline = time.monotonic() + budget
+    ordered = _tts_key_order(keys)
+    # Railway/AWS: direct (USE_PROXY unset). Laptop: SOCKS via 10809, then 10808.
+    _proxy_urls = ("socks5://127.0.0.1:10809", "socks5://127.0.0.1:10808") if os.getenv("USE_PROXY") == "1" else (None,)
+    last_reason = ""
+    transient = 0
+
+    def _cleanup():
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
     for _proxy_url in _proxy_urls:
-        connector = ProxyConnector.from_url(_proxy_url) if _proxy_url else None
-        async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=120)) as sess:
-            for key in keys:
+        if _proxy_url:
+            from aiohttp_socks import ProxyConnector
+            connector = ProxyConnector.from_url(_proxy_url)
+        else:
+            import socket
+            connector = aiohttp.TCPConnector(family=socket.AF_INET)  # AWS: no IPv6 egress
+        proxy_dead = False
+        async with aiohttp.ClientSession(connector=connector) as sess:
+            for n, key in enumerate(ordered, 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 3:
+                    _cleanup()
+                    logger.info("tts budget exhausted after %d keys", n - 1)
+                    return None, f"همه‌ی تلاش‌ها از سقف {int(budget)} ثانیه گذشت ({last_reason or 'بدون جواب'})."
+                if progress is not None and n > 1:
+                    try:
+                        await progress(n, len(ordered), last_reason)
+                    except Exception:
+                        pass
+                kidx = _gemini_key_index(key)
                 try:
                     async with sess.post(
                         "https://generativelanguage.googleapis.com/v1beta/interactions",
                         headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                         json=payload,
+                        timeout=aiohttp.ClientTimeout(total=min(per_key, remaining)),
                     ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            audio_data = None
-                            audio_mime = ""
-                            for step in data.get("steps", []):
-                                if step.get("type") != "model_output":
-                                    continue
-                                for item in step.get("content", []):
-                                    if item.get("type") == "audio" and item.get("data"):
-                                        audio_data = item["data"]
-                                        audio_mime = item.get("mime_type", "")
-                            if not audio_data:
-                                continue
-                            raw = base64.b64decode(audio_data)
-                            if raw[:4] == b"RIFF" or "wav" in audio_mime.lower():
-                                wav_path.write_bytes(raw)
-                            else:
-                                with wave.open(str(wav_path), "wb") as w:
-                                    w.setnchannels(1)
-                                    w.setsampwidth(2)
-                                    w.setframerate(24000)
-                                    w.writeframes(raw)
-                            conv = subprocess.run(
-                                ["ffmpeg", "-y", "-v", "error", "-i", str(wav_path), "-c:a", "libopus", "-b:a", "64k", str(ogg_path)],
-                                capture_output=True, text=True,
-                            )
-                            if conv.returncode == 0 and ogg_path.exists() and ogg_path.stat().st_size > 0:
-                                try:
-                                    wav_path.unlink(missing_ok=True)
-                                except Exception:
-                                    pass
-                                return ogg_path, None
-                            return None, "تبدیل صوت ناموفق بود."
-                        if resp.status == 400:
-                            return None, "متن برای تبدیل مناسب نیست."
-                        if resp.status in (429, 403, 500, 502, 503):
-                            _gemini_mark_bad(key)
+                        status = resp.status
+                        body_txt = await resp.text()
+                    try:
+                        data = json.loads(body_txt)
+                    except Exception:
+                        data = None
+                except asyncio.TimeoutError:
+                    logger.info("tts key #%d timed out after %.0fs; trying next key", kidx, min(per_key, remaining))
+                    _gemini_mark_bad(key, 120)
+                    last_reason = "کلید قبلی دیر جواب داد"
+                    transient += 1
+                    continue
+                except Exception as e:
+                    logger.info("tts key #%d network error (%s)", kidx, type(e).__name__)
+                    last_reason = "خطای شبکه"
+                    transient += 1
+                    if _proxy_url is not None:
+                        proxy_dead = True
+                        break  # this proxy is dead -> next proxy
+                    if transient >= 3:
+                        _cleanup()
+                        return None, "خطای شبکه در تماس با سرویس صوت (۳ بار پشت هم)."
+                    continue
+                kind = _gemini_error_kind(status, data)
+                if kind == "ok" and isinstance(data, dict):
+                    audio_data = None
+                    audio_mime = ""
+                    for step in data.get("steps", []) or []:
+                        if step.get("type") != "model_output":
+                            continue
+                        for item in step.get("content", []) or []:
+                            if item.get("type") == "audio" and item.get("data"):
+                                audio_data = item["data"]
+                                audio_mime = item.get("mime_type", "")
+                    if not audio_data:
+                        logger.info("tts key #%d returned no audio; trying next key", kidx)
+                        last_reason = "جواب بدون صدا"
                         continue
-                except Exception:
-                    if _proxy_url is None:
-                        continue  # direct mode: try next key
-                    break  # network error on this proxy -> try next proxy
-            else:
-                return None, "همه کلیدها جواب ندادند، بعدا دوباره تلاش کن."
+                    raw = base64.b64decode(audio_data)
+                    if raw[:4] == b"RIFF" or "wav" in audio_mime.lower():
+                        wav_path.write_bytes(raw)
+                    else:
+                        with wave.open(str(wav_path), "wb") as w:
+                            w.setnchannels(1)
+                            w.setsampwidth(2)
+                            w.setframerate(24000)
+                            w.writeframes(raw)
+                    try:
+                        conv = await asyncio.to_thread(_tts_ffmpeg_to_ogg, wav_path, ogg_path)
+                    except FileNotFoundError:
+                        _cleanup()
+                        return None, "ffmpeg روی سرور نصب نیست."
+                    except Exception as e:
+                        _cleanup()
+                        return None, f"تبدیل صوت ناموفق بود ({type(e).__name__})."
+                    if conv.returncode == 0 and ogg_path.exists() and ogg_path.stat().st_size > 0:
+                        try:
+                            wav_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        if n > 1:
+                            logger.info("tts succeeded on key #%d after %d failed attempt(s)", kidx, n - 1)
+                        return ogg_path, None
+                    _cleanup()
+                    logger.info("tts convert failed, cleaned tmpdir %s", tmpdir)
+                    return None, "تبدیل صوت ناموفق بود."
+                logger.info("tts key #%d failed, status %s (%s)", kidx, status, kind)
+                if kind == "request":
+                    _cleanup()
+                    logger.info("tts rejected (%s), cleaned tmpdir %s", status, tmpdir)
+                    return None, "متن برای تبدیل مناسب نیست."
+                if kind == "model":
+                    _cleanup()
+                    return None, f"مدل صوت «{TTS_MODEL}» در دسترس نیست (HTTP 404)."
+                _gemini_mark_bad(key, _gemini_cooldown(status))
+                last_reason = f"کلید قبلی رد شد (HTTP {status})"
+                if kind in ("server", "net"):
+                    transient += 1
+                    if transient >= 3:
+                        _cleanup()
+                        return None, "سرویس صوت جمینای الان شلوغ است؛ چند دقیقه دیگر دوباره بزن."
+        if not proxy_dead:
+            _cleanup()
+            logger.info("tts all keys failed, cleaned tmpdir %s", tmpdir)
+            return None, f"همه‌ی {len(ordered)} کلید امتحان شد و جواب نداد ({last_reason or 'نامشخص'})."
+    _cleanup()
+    logger.info("tts network error, cleaned tmpdir %s", tmpdir)
     return None, "خطای شبکه در تماس با سرویس صوت."
+
+
+# --- STT (.stt / .stts, 2026-11-21) ---
+# تایپ ویس/آدیو/ویدیوی ریپلای‌شده با مدل اختصاصی تایپ صوت جمینای.
+# gemini-2.5-flash روی کلیدهای تازه ۴۰۴ می‌دهد؛ gemini-3.5-transcribe وریفای‌شده.
+STT_MODEL = "gemini-3.5-transcribe"
+STT_MAX_MB = 50
+STT_CHUNK_SECONDS = 600
+STT_PROMPT = (
+    "Transcribe this audio verbatim in its original language "
+    "(Persian or English, auto-detect). Return only the transcript text, "
+    "no commentary, no timestamps, no speaker labels."
+)
+
+
+async def gemini_stt_chunk(mp3_path):
+    """Transcribe one mp3 chunk. Returns (text, error_fa_or_None)."""
+    import base64
+
+    try:
+        data = base64.b64encode(Path(mp3_path).read_bytes()).decode()
+    except Exception:
+        return "", "خواندن فایل صوتی ناموفق بود."
+    payload = {
+        "contents": [{"parts": [
+            {"text": STT_PROMPT},
+            {"inline_data": {"mime_type": "audio/mp3", "data": data}},
+        ]}],
+        "generationConfig": {"temperature": 0.0},
+    }
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + STT_MODEL + ":generateContent"
+    server_errors = 0
+    for _ in range(max(len(GEMINI_KEYS), 1)):
+        key = _gemini_next_key()
+        if not key:
+            return "", "همه‌ی کلیدهای جمینای موقتاً در استراحت‌اند؛ چند دقیقه دیگر دوباره بزن."
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        status, resp = await _aiohttp_json("POST", url, headers, payload, timeout=300)
+        kind = _gemini_error_kind(status, resp)
+        if kind == "ok" and isinstance(resp, dict):
+            text, _finish = _gemini_extract_text(resp)
+            if text:
+                return text, None
+            return "", "پاسخ خالی از سرویس تایپ برگشت."
+        logger.info("gemini stt failed, status %s (%s), key #%d", status, kind, _gemini_key_index(key))
+        if kind == "model":
+            # FIX(04): 404 یعنی مدل، نه کلید؛ کلیدها را مسموم نکن.
+            return "", f"مدل تایپ «{STT_MODEL}» در دسترس نیست (HTTP 404)."
+        if kind == "request":
+            return "", f"سرویس تایپ این فایل را نپذیرفت (HTTP {status})."
+        _gemini_mark_bad(key, _gemini_cooldown(status))
+        if kind in ("server", "net"):
+            server_errors += 1
+            if server_errors >= 2:
+                return "", "سرویس تایپ جمینای الان جواب نمی‌دهد؛ کمی بعد دوباره بزن."
+    return "", "همه کلیدها جواب ندادند، بعدا دوباره تلاش کن."
+
+
+def _stt_split_audio(src_path, out_dir):
+    """ffmpeg -> mp3 mono 16k, split into <=STT_CHUNK_SECONDS chunks. Returns list[Path]."""
+    import subprocess
+
+    merged = out_dir / "audio.mp3"
+    conv = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(src_path),
+         "-ac", "1", "-ar", "16000", "-b:a", "64k", str(merged)],
+        capture_output=True, text=True, timeout=600,
+    )
+    if conv.returncode != 0 or not merged.exists() or merged.stat().st_size == 0:
+        raise RuntimeError("تبدیل صوت ناموفق بود.")
+    pattern = out_dir / "chunk_%03d.mp3"
+    seg = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(merged),
+         "-f", "segment", "-segment_time", str(STT_CHUNK_SECONDS),
+         "-c", "copy", str(pattern)],
+        capture_output=True, text=True, timeout=600,
+    )
+    chunks = sorted(out_dir.glob("chunk_*.mp3"))
+    try:
+        merged.unlink(missing_ok=True)
+    except Exception:
+        pass
+    if seg.returncode != 0 or not chunks:
+        raise RuntimeError("تقسیم صوت ناموفق بود.")
+    return chunks
 
 
 async def deliver_ai_answer(event, text, header_plain, header_rich, header_html, results):
@@ -3348,15 +3847,58 @@ async def deliver_ai_answer(event, text, header_plain, header_rich, header_html,
 AI_DISCLAIMER = "این متن توسط هوش مصنوعی نوشته شده و نظر شخصی من نیست و ممکن است نادرست باشد."
 
 
+APIFY_LAST_ERROR = ""
+
+
 async def apify_search(query):
     """Search the web with Apify google-search-scraper (1 page, 1 query).
 
     Returns a list of {title, url, snippet}. Cost is input-bound: one search
     page, no full-page scraping in v1.
+
+    FIX(05): اول endpoint همگام run-sync-get-dataset-items (یک درخواست، بدون
+    حلقه‌ی پولینگ ۱ ثانیه‌ای و ۳+ اتصال TLS تازه). علت شکست در
+    APIFY_LAST_ERROR می‌ماند تا کاربر بفهمد چرا «بدون جستجو» شد.
     """
+    global APIFY_LAST_ERROR
+    APIFY_LAST_ERROR = ""
     if not APIFY_TOKEN:
+        APIFY_LAST_ERROR = "توکن جستجو (APIFY_TOKEN) تنظیم نشده"
         return []
     headers = {"Authorization": "Bearer " + APIFY_TOKEN, "Content-Type": "application/json"}
+    try:
+        sync_timeout = int(os.getenv("APIFY_SYNC_TIMEOUT", "25") or 25)
+    except ValueError:
+        sync_timeout = 25
+    status, items = await _aiohttp_json(
+        "POST",
+        "https://api.apify.com/v2/acts/apify~google-search-scraper/run-sync-get-dataset-items"
+        f"?timeout={sync_timeout}&limit=20",
+        headers,
+        {"queries": query, "maxPagesPerQuery": 1},
+        timeout=sync_timeout + 5,
+    )
+    if isinstance(items, list):
+        out = _apify_parse_items(items)
+        if not out:
+            APIFY_LAST_ERROR = "جستجو نتیجه‌ای نداد"
+        return out
+    if status in (401, 403):
+        APIFY_LAST_ERROR = f"توکن Apify رد شد (HTTP {status})"
+        return []
+    if status == 402:
+        APIFY_LAST_ERROR = "اعتبار حساب Apify تمام شده (HTTP 402)"
+        return []
+    if status in (0, 408):
+        APIFY_LAST_ERROR = f"Apify در {sync_timeout} ثانیه جواب نداد"
+        return []
+    logger.info("apify sync endpoint status %s; falling back to async run", status)
+    return await _apify_search_async(query, headers)
+
+
+async def _apify_search_async(query, headers):
+    """مسیر قدیمی (ساخت run + پولینگ)؛ فقط اگر endpoint همگام در دسترس نبود."""
+    global APIFY_LAST_ERROR
     status, run = await _aiohttp_json(
         "POST",
         "https://api.apify.com/v2/acts/apify~google-search-scraper/runs",
@@ -3366,6 +3908,7 @@ async def apify_search(query):
     )
     if not run or not isinstance(run, dict):
         logger.info("apify run create failed, status %s", status)
+        APIFY_LAST_ERROR = f"ساخت جستجو در Apify ناموفق بود (HTTP {status})"
         return []
     data = run.get("data") or {}
     run_id = data.get("id")
@@ -3392,7 +3935,12 @@ async def apify_search(query):
     )
     if not isinstance(items, list):
         logger.info("apify dataset items not a list, status %s", status3)
+        APIFY_LAST_ERROR = f"نتیجه‌ی جستجو خوانده نشد (HTTP {status3})"
         return []
+    return _apify_parse_items(items)
+
+
+def _apify_parse_items(items):
     out = []
     for item in items:
         if not isinstance(item, dict):
@@ -3417,7 +3965,7 @@ async def apify_search(query):
     return out
 
 
-async def llm_answer(question, results, system_prompt_override=None, user_prompt_override=None):
+async def llm_answer(question, results, system_prompt_override=None, user_prompt_override=None, model_override=None):
     """Answer a question in Persian from Apify search results.
 
     OpenAI-compatible providers (openai, openrouter, or any base URL) use the
@@ -3425,7 +3973,7 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
     None on failure, so the caller can fall back to the raw search results.
     """
     provider = (LLM_PROVIDER or "openai").strip().lower()
-    model = (LLM_MODEL or "").strip()
+    model = (model_override or LLM_MODEL or "").strip()
     if provider == "gemini":
         model = model or "gemini-3.8-flash"
     elif provider == "openrouter":
@@ -3437,10 +3985,17 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
         context_lines.append(f"{i}. {r['title']} ({r['url']}): {r['snippet']}")
     context = chr(10).join(context_lines)
     system_prompt = (
-        "You are a helpful assistant. Answer in Persian (Farsi), concisely, "
-        "for a mobile chat. Use ONLY the search results below. If the answer "
-        "is not in the results, say so plainly instead of guessing. Do not "
-        "use markdown. For plain answers, use plain Persian text with no HTML. "
+        # FIX(07): «concisely» + «ONLY the search results» + «under 300 words»
+        # روی snippetهای ۸۰۰ کاراکتری گوگل، علت اصلی جواب‌های نازک بود (مستقل از مدل).
+        "You are a helpful assistant. Answer in Persian (Farsi) for a mobile chat. "
+        f"Today is {_ai_today_fa()}. "
+        "Base facts that change over time (prices, news, dates, versions, who holds "
+        "a role) on the search results below. You may add well-established background "
+        "knowledge to make the answer complete and useful, but never contradict the "
+        "results. If the results do not cover part of the question, say which part is "
+        "uncertain instead of guessing. Structure: the direct answer in the first "
+        "sentence, then the key details, numbers, steps or comparisons the user needs. "
+        "Do not use markdown. For plain answers, use plain Persian text with no HTML. "
         "RICH OUTPUT: If the answer naturally contains a table, comparison, "
         "list with headings, or the user asks for a table or a rich message, "
         "output RICH HTML ONLY, no markdown, no code fences, no text outside HTML. "
@@ -3456,13 +4011,15 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
         "tg-emoji tag. Never invent an emoji-id. Do not use plain Unicode emojis in Rich "
         "output; use the premium tags instead. "
         "Do NOT include sources; the bot appends real source links itself. "
-        "Do NOT invent URLs. Keep the answer under 300 words. "
+        "Do NOT invent URLs. Length: short for simple factual questions; up to about "
+        "400 words when the question needs explanation or comparison. Never stop mid-thought. "
         "Iranian money units: many Iranian sources quote prices in rials "
         "(ریال). 1 تومان = 10 ریال. If a source number is in rials, divide "
         "by 10 before reporting it in تومان, and always state the unit. "
         "Never label a rial number as تومان. Sanity check: the Iranian "
         "free-market dollar is in the hundreds of thousands of تومان (around "
-        "270,000), not millions; a dollar number in the millions of تومان "
+        + os.getenv("AI_USD_TOMAN_HINT", "270,000") +
+        "), not millions; a dollar number in the millions of تومان "
         "is almost certainly rials, so convert it. If sources disagree, "
         "report each source's number separately instead of mixing numbers "
         "from different sources into one range."
@@ -3486,27 +4043,45 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
                 "contents": [{"parts": [{"text": system_prompt + chr(10) + chr(10) + user_prompt}]}],
                 "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2000},
             }
-            # Shared pool: try keys round-robin; a 429 / quota / server error
-            # cools that key down and moves to the next one. A 400 is
-            # request-specific, not key-specific, so stop at once.
+            # FIX(04): چرخش کلید با طبقه‌بندی درست خطا (بالا را ببین).
+            # «or LLM_API_KEY» حذف شد: وقتی همه‌ی کلیدهای استخر در استراحت
+            # بودند، کلید رله‌ی قدیمی به گوگل فرستاده می‌شد → 400 → شکست.
+            global LLM_LAST_ERROR
+            LLM_LAST_ERROR = ""
+            server_errors = 0
+            per_call_timeout = int(os.getenv("AI_LLM_TIMEOUT", "45") or 45)
             for _ in range(max(len(GEMINI_KEYS), 1)):
-                key = _gemini_next_key() or LLM_API_KEY
+                key = _gemini_next_key()
                 if not key:
+                    LLM_LAST_ERROR = "همه‌ی کلیدهای جمینای موقتاً در استراحت‌اند"
                     break
                 headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
-                status, data = await _aiohttp_json("POST", url, headers, payload, timeout=120)
-                if status == 400:
-                    logger.info("gemini answer failed, status 400, key #%d", _gemini_key_index(key))
+                status, data = await _aiohttp_json("POST", url, headers, payload, timeout=per_call_timeout)
+                kind = _gemini_error_kind(status, data)
+                if kind == "ok":
+                    text, finish = _gemini_extract_text(data)
+                    if text:
+                        if finish == "MAX_TOKENS":
+                            logger.info("gemini answer truncated (MAX_TOKENS), model %s", model)
+                        return text
+                    LLM_LAST_ERROR = "مدل جواب خالی داد" + (f" ({finish})" if finish else "")
+                    logger.info("gemini answer empty, finish %s, key #%d", finish, _gemini_key_index(key))
+                    continue
+                logger.info("gemini answer failed, status %s (%s), key #%d", status, kind, _gemini_key_index(key))
+                if kind == "request":
+                    LLM_LAST_ERROR = f"درخواست رد شد (HTTP {status})"
                     return None
-                if data and isinstance(data, dict):
-                    cands = data.get("candidates") or []
-                    if cands:
-                        parts = ((cands[0].get("content") or {}).get("parts") or [])
-                        if parts and parts[0].get("text"):
-                            return parts[0]["text"].strip()
-                if status in (429, 403, 500, 502, 503):
-                    _gemini_mark_bad(key)
-                logger.info("gemini answer failed, status %s, key #%d", status, _gemini_key_index(key))
+                if kind == "model":
+                    LLM_LAST_ERROR = f"مدل {model} پیدا نشد (HTTP 404)"
+                    return None
+                _gemini_mark_bad(key, _gemini_cooldown(status))
+                if kind in ("server", "net"):
+                    server_errors += 1
+                    LLM_LAST_ERROR = "سرویس جمینای شلوغ است یا جواب نمی‌دهد" if kind == "server" else "خطای شبکه تا جمینای"
+                    if server_errors >= 2:
+                        break
+                else:
+                    LLM_LAST_ERROR = f"کلید رد شد (HTTP {status})"
             return None
         if provider == "openrouter":
             base = "https://openrouter.ai/api/v1"
@@ -3548,7 +4123,99 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
         return None
 
 
-async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
+def _ai_today_fa() -> str:
+    try:
+        return f"{get_jalali_date()} (Gregorian {_now_local().strftime('%Y-%m-%d')})"
+    except Exception:
+        return _now_local().strftime("%Y-%m-%d")
+
+
+def _ai_no_search_prompt() -> str:
+    return (
+        "You are a helpful assistant. Answer in Persian (Farsi), for a mobile chat, "
+        "from your own knowledge (web search is unavailable right now). "
+        f"Today is {_ai_today_fa()}. "
+        "Give a complete, useful answer: the direct answer first, then the key details, "
+        "steps or numbers the user needs. Short for simple questions, up to about 350 words "
+        "for questions that need explanation. Do not use markdown; plain Persian text. "
+        "For anything time-sensitive (prices, news, who holds a role, latest versions), say "
+        "clearly that it may be out of date and give what you know with its approximate date "
+        "instead of refusing."
+    )
+
+
+async def _ai_search_with_budget(query):
+    """FIX(06): سقف زمانی جستجو. قبلاً جستجو تا ~۴ دقیقه (۶۰+۱۲۰+۶۰ ثانیه)
+    می‌توانست طول بکشد و پیام «در حال جستجو...» همان‌جا می‌ماند.
+    Returns (results, reason_fa)."""
+    try:
+        budget = float(os.getenv("AI_SEARCH_BUDGET", "32") or 32)
+    except ValueError:
+        budget = 32.0
+    try:
+        res = await asyncio.wait_for(apify_search(query), timeout=budget)
+    except asyncio.TimeoutError:
+        return [], f"جستجو بیش از {int(budget)} ثانیه طول کشید"
+    except Exception as e:
+        logger.warning("ai search crashed (%s)", type(e).__name__)
+        return [], f"جستجو خطا داد ({type(e).__name__})"
+    if not res:
+        return [], (APIFY_LAST_ERROR or "جستجو نتیجه‌ای نداد")
+    return res, ""
+
+
+_AI_DEEP_HINTS = ("چرا", "چطور", "چگونه", "مقایسه", "فرق", "تفاوت", "توضیح", "بررسی",
+                  "مزایا", "معایب", "آموزش", "راهنما", "تحلیل", "why", "how", "compare")
+
+
+def _ai_answer_is_thin(question: str, answer: str) -> bool:
+    """FIX(07): جواب برای سوالِ «توضیحی» کمتر از ۶۰ کلمه = نازک."""
+    q = question or ""
+    words_answer = len(re.sub(r"<[^>]+>", " ", answer or "").split())
+    complex_q = len(q.split()) >= 6 or any(h in q.lower() for h in _AI_DEEP_HINTS)
+    return complex_q and words_answer < 60
+
+
+async def _ai_maybe_deepen(event, question, results, answer, **kwargs):
+    """اگر LLM_MODEL_DEEP تنظیم شده و جواب اول نازک بود، یک بار با مدل
+    عمیق‌تر (مثلاً hydrogen) تلاش کن؛ شکست/دیرکرد = همان جواب اول."""
+    deep_model = (os.getenv("LLM_MODEL_DEEP", "") or "").strip()
+    if not deep_model or deep_model == (LLM_MODEL or "").strip() or not _ai_answer_is_thin(question, answer):
+        return answer
+    try:
+        await event.edit("🧠 جواب اول کوتاه بود؛ دارم با مدل عمیق‌تر کامل‌ترش می‌کنم...", parse_mode=ZHTML)
+    except Exception:
+        pass
+    try:
+        budget = float(os.getenv("AI_DEEP_BUDGET", "25") or 25)
+    except ValueError:
+        budget = 25.0
+    t0 = time.monotonic()
+    try:
+        deep = await asyncio.wait_for(llm_answer(question, results, model_override=deep_model, **kwargs), timeout=budget)
+    except asyncio.TimeoutError:
+        deep = None
+    logger.info("ai deep escalation: model=%s ok=%s %.1fs", deep_model, bool(deep), time.monotonic() - t0)
+    if deep and len(deep) > len(answer):
+        return deep
+    return answer
+
+
+async def _llm_with_budget(*args, **kwargs):
+    """FIX(06): سقف زمانی کل جواب مدل (همه‌ی کلیدها روی هم)."""
+    global LLM_LAST_ERROR
+    try:
+        budget = float(os.getenv("AI_LLM_BUDGET", "60") or 60)
+    except ValueError:
+        budget = 60.0
+    try:
+        return await asyncio.wait_for(llm_answer(*args, **kwargs), timeout=budget)
+    except asyncio.TimeoutError:
+        LLM_LAST_ERROR = f"مدل بیش از {int(budget)} ثانیه جواب نداد"
+        return None
+
+
+async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
     """Short v4 command vocabulary. Legacy commands remain aliases."""
     p = esc(db.data["prefix"])
     bk = db.data["backup"]
@@ -3619,7 +4286,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                 ("💰", f"{p}price دلار", "فقط بخش بازار ایران"),
                 ("💰", f"{p}price طلا", "فقط بخش بازار ایران"),
             ]),
-            ("🧠", "هوش مصنوعی", "سوال با سرچ وب، خلاصه پیام، راستی‌آزمایی و ریچ‌سازی پیام. اول هر پاسخ: «این متن توسط هوش مصنوعی نوشته شده و نظر شخصی من نیست و ممکن است نادرست باشد.» سوال بالای جواب می‌آید و منابع داخل متن با لینک‌اند؛ اگر جواب جدول/تیتر داشته باشد، ریچ می‌شود. پاسخ‌ها با ایموجی پریمیوم همراه‌اند.", [
+            ("🧠", "هوش مصنوعی", "سوال با سرچ وب، خلاصه پیام، راستی‌آزمایی و ریچ‌سازی پیام. اول هر پاسخ: «این متن توسط هوش مصنوعی نوشته شده و نظر شخصی من نیست و ممکن است نادرست باشد.» سوال بالای جواب می‌آید و منابع داخل متن با لینک‌اند؛ اگر جواب جدول/تیتر داشته باشد، ریچ می‌شود. پاسخ‌ها با ایموجی پریمیوم همراه‌اند. TTS ویس کلونینگ ندارد: صدا فقط از لیست آماده جمینای انتخاب می‌شود، نمونه صوتی نمی‌گیرد؛ «صدای سفارشی» یعنی پریست (صدای آماده + احساس + برچسب) که با settts ذخیره می‌شود.", [
                 ("🧠", f"{p}ai سوال", "پاسخ با سرچ وب و منابع"),
                 ("🧠", f"{p}ai خلاصه کن", "ریپلای روی پیام: خلاصه همان پیام"),
                 ("🧠", f"{p}ai واقعی؟", "ریپلای روی پیام: بررسی واقعی بودن با حکم و دلیل"),
@@ -3630,7 +4297,18 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                 ("🎙", f"{p}tts زن شاد متن", "متن مستقیم: ویس با صدای زن و احساس شاد"),
                 ("🎙", f"{p}tts زن شاد متن + ریپلای", "ریپلای روی پیام + متن خودت: متن خودت خوانده می‌شود، ویس روی همان پیام می‌رود"),
                 ("🎙", f"{p}tts زن شاد + ریپلای", "ریپلای بدون متن: پیام ریپلای‌شده خوانده می‌شود"),
-                ("🎙", f"{p}tts", "صدا: زن/مرد (پیش‌فرض مرد)؛ احساس‌ها با حداکثر شدت: شاد، غمگین, عصبانی، آرام، ترسناک، عاشقانه، خسته، جدی، بامزه، نجوا، فریاد، خنثی؛ کپی ویس و پیام وضعیت در کانال TTS می‌روند؛ حداکثر ۲۰۰۰ کاراکتر"),
+                ("🎙", f"{p}tts Puck شاد متن", "صدای آماده جمینای با نام انگلیسی + احساس؛ لیست کامل با .voices"),
+                ("🎙", f"{p}tts1 متن", "پریست ۱ (پیش‌فرض: Charon، راوی مرد)"),
+                ("🎙", f"{p}tts2 متن", "پریست ۲ (پیش‌فرض: Kore، زن)"),
+                ("🎙", f"{p}tts3 متن", "پریست ۳ (پیش‌فرض: Puck، مرد جوان شاد)"),
+                ("🎙", f"{p}tts4 متن", "پریست ۴ (Fenrir، مرد هیجانی) تا پریست ۱۰ (Sulafat، مرد گرم)؛ لیست کامل با .ttslist"),
+                ("📝", f"{p}stt", "ریپلای روی ویس/آدیو/ویدیو: تایپ متن و فرستادن همان‌جا"),
+                ("📝", f"{p}stts", "ریپلای روی ویس/آدیو/ویدیو: تایپ متن و فرستادن فقط به سیو مسیج"),
+                ("🎙", f"{p}settts 1 Puck شاد برچسب", "تعریف/تغییر پریست ۱ تا ۱۰: صدا + احساس + برچسب فارسی"),
+                ("🎙", f"{p}makevoice نام صدا احساس برچسب", "ساخت ویس نام‌دار (مثل هایمیا: Leda، بامزه)؛ استفاده با .tts نام متن؛ حذف با .delvoice نام"),
+                ("🎙", f"{p}ttslist", "لیست پریست‌های ثبت‌شده"),
+                ("🎙", f"{p}voices", "لیست همه صداهای آماده جمینای (زن/مرد)"),
+                ("🎙", f"{p}tts", "صدا: زن/مرد یا نام انگلیسی صدا (پیش‌فرض مرد)؛ احساس‌ها با حداکثر شدت: شاد، غمگین, عصبانی، آرام، ترسناک، عاشقانه، خسته، جدی، بامزه، نجوا، فریاد، خنثی؛ کپی ویس و پیام وضعیت در کانال TTS می‌روند؛ حداکثر ۲۰۰۰ کاراکتر"),
             ]),
             ("👤", "پروفایل و حضور", "نام، بیو و حالت آنلاین؛ تنظیم‌های بیشتر با دکمه در پنل بخش پروفایل.", [
                 ("👤", f"{p}setname نام", "تنظیم نام اصلی اکانت"),
@@ -3751,7 +4429,14 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         await event.edit("در حال گرفتن قیمت‌های زنده...")
         crypto, ir, dollar, tgju_date = await get_price_data()
         if not crypto and not ir:
-            await event.edit("قیمت‌ها در دسترس نیست. دوباره تلاش کن.")
+            # FIX(14): به‌جای «در دسترس نیست» کلی، بگو کدام منبع جواب نداد.
+            await event.edit(
+                "❌ قیمت‌ها نیامد:\n"
+                f"• CoinGecko (ارز دیجیتال): {'✅' if crypto else 'جواب نداد'}\n"
+                f"• TGJU (دلار، طلا، سکه): {'✅' if ir else 'جواب نداد — از IP آمریکا ممکن است بلاک باشد (محدودیت شناخته‌شده)'}\n"
+                f"• Wallex (تتر): {'✅' if dollar else 'جواب نداد'}\n"
+                "چند دقیقه دیگر دوباره بزن."
+            )
             return True
         q = arg.strip().lower()
         lines = []
@@ -3761,7 +4446,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
             usd = info.get("usd")
             chg = info.get("usd_24h_change")
             if usd is None:
-                await event.edit("این ارز پیدا نشد.")
+                await event.edit("این ارز پیدا نشد." if crypto else "قیمت ارز دیجیتال نیامد (CoinGecko جواب نداد). کمی بعد دوباره بزن.")
                 return True
             lines.append("ارز | قیمت (دلار) | قیمت (تومان) | تغییر")
             lines.append("----------------------------------------")
@@ -3776,8 +4461,12 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
             order = ["btc", "eth", "sol", "bnb", "xrp", "doge", "trx", "ada", "usdt"]
             seen = set()
             lines.append("<b>ارز دیجیتال (تتر زنده)</b>")
-            lines.append("ارز | قیمت (دلار) | قیمت (تومان) | تغییر")
-            lines.append("----------------------------------------")
+            if not crypto:
+                lines.append("CoinGecko جواب نداد؛ این بخش فعلاً خالی است.")
+                order = []
+            else:
+                lines.append("ارز | قیمت (دلار) | قیمت (تومان) | تغییر")
+                lines.append("----------------------------------------")
             for sym in order:
                 cid, label = PRICE_COINS[sym]
                 if cid in seen:
@@ -3840,7 +4529,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                 await event.edit("روی یک پیام متنی ریپلای کن.", parse_mode=ZHTML)
                 return True
             if reply_kind == "summarize":
-                if not LLM_API_KEY:
+                if not _llm_configured():
                     await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
                     return True
                 await event.edit("در حال خلاصه کردن پیام...", parse_mode=ZHTML)
@@ -3875,14 +4564,14 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
             if not APIFY_TOKEN:
                 await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
                 return True
-            if not LLM_API_KEY:
+            if not _llm_configured():
                 await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
                 return True
-            await event.edit("در حال بررسی واقعی بودن پیام...", parse_mode=ZHTML)
-            fc_results = await apify_search(" ".join(reply_text.split())[:300])
+            await event.edit("🔎 دارم برای راستی‌آزمایی جستجو می‌کنم...", parse_mode=ZHTML)
+            fc_results, fc_note = await _ai_search_with_budget(" ".join(reply_text.split())[:300])
             if not fc_results:
                 excerpt0 = " ".join(reply_text.split())[:200]
-                await event.edit("پیام بررسی‌شده: " + esc(excerpt0) + chr(10) + chr(10) + "برای بررسی، نتیجه سرچی پیدا نشد.", parse_mode=ZHTML)
+                await event.edit("پیام بررسی‌شده: " + esc(excerpt0) + chr(10) + chr(10) + "⚠️ راستی‌آزمایی بدون جستجو ممکن نیست و جستجو جواب نداد: " + esc(fc_note) + "." + chr(10) + "چند دقیقه دیگر دوباره بزن.", parse_mode=ZHTML)
                 return True
             fc_prompt = (
                 "You are a Persian fact-checker. Given a message/claim and web search results, judge it as: "
@@ -3906,30 +4595,59 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                 f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
                 for name, (ch, did) in AI_EMOJI_MAP.items()
             )
-            fc_answer = await llm_answer(fc_question, fc_results, system_prompt_override=fc_prompt)
+            fc_answer = await _llm_with_budget(fc_question, fc_results, system_prompt_override=fc_prompt)
             if not fc_answer:
                 lines = [f"{i + 1}. {r['title']} - {r['url']}" for i, r in enumerate(fc_results[:5])]
-                await event.edit("پیام بررسی‌شده: " + " ".join(reply_text.split())[:200] + chr(10) + chr(10) + "بررسی مدل ناموفق بود؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
+                await event.edit("پیام بررسی‌شده: " + " ".join(reply_text.split())[:200] + chr(10) + chr(10) + "بررسی مدل ناموفق بود (" + (LLM_LAST_ERROR or "جواب نداد") + ")؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
                 return True
             excerpt = " ".join(reply_text.split())[:200]
             await deliver_ai_answer(event, fc_answer, "پیام بررسی‌شده: " + excerpt, "<h2>بررسی واقعی بودن پیام</h2>", "<b>پیام بررسی‌شده:</b> " + esc(excerpt), fc_results)
             return True
-        if not APIFY_TOKEN:
-            await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
+        # FIX(06): نبودِ توکن جستجو دیگر .ai را نمی‌کشد؛ مستقیم می‌رود
+        # سراغ جواب «بدون جستجو». هر مرحله سقف زمانی دارد و علت شکست گفته می‌شود.
+        if not _llm_configured():
+            await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است (GEMINI_API_KEYS).", parse_mode=ZHTML)
             return True
-        if not LLM_API_KEY:
-            await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
-            return True
-        await event.edit(f"در حال جستجو و پاسخ به: {esc(arg.strip()[:200])}...", parse_mode=ZHTML)
-        results = await apify_search(arg.strip())
+        q_ai = arg.strip()
+        t_ai0 = time.monotonic()
+        await event.edit(f"🔎 دارم جستجو می‌کنم: {esc(q_ai[:200])}...", parse_mode=ZHTML)
+        results, search_note = await _ai_search_with_budget(q_ai)
+        t_search = time.monotonic() - t_ai0
         if not results:
-            await event.edit(f"سوال: {esc(arg.strip()[:200])}" + chr(10) + "جستجو نتیجه‌ای نداد.", parse_mode=ZHTML)
+            # Search is down / slow / token dead: answer from the model's own
+            # knowledge instead of giving up. Marked as no-search.
+            await event.edit(f"✍️ جستجو جواب نداد ({esc(search_note)})؛ دارم از دانش خود مدل جواب می‌نویسم... (بدون جستجو)", parse_mode=ZHTML)
+            fb_answer = await _llm_with_budget(q_ai, [], system_prompt_override=_ai_no_search_prompt())
+            if fb_answer:
+                fb_answer = await _ai_maybe_deepen(event, q_ai, [], fb_answer, system_prompt_override=_ai_no_search_prompt())
+            logger.info("ai timing: search=%.1fs (failed: %s) llm=%.1fs mode=no-search", t_search, search_note, time.monotonic() - t_ai0 - t_search)
+            if not fb_answer:
+                await event.edit(
+                    f"سوال: {esc(q_ai[:200])}" + chr(10) + chr(10)
+                    + "❌ جوابی آماده نشد." + chr(10)
+                    + f"• جستجو: {esc(search_note)}" + chr(10)
+                    + f"• مدل: {esc(LLM_LAST_ERROR or 'جواب نداد')}" + chr(10)
+                    + "چند دقیقه دیگر دوباره بزن.",
+                    parse_mode=ZHTML,
+                )
+                return True
+            ns_label = "🔕 بدون جستجو — " + search_note + "؛ ممکن است به‌روز نباشد."
+            await deliver_ai_answer(
+                event, fb_answer.strip(),
+                "سوال: " + q_ai + chr(10) + ns_label,
+                "<h2>" + esc(q_ai[:200]) + "</h2><p><i>" + esc(ns_label) + "</i></p>",
+                "<b>سوال:</b> " + esc(q_ai) + chr(10) + "<i>" + esc(ns_label) + "</i>",
+                None,
+            )
             return True
-        await event.edit(f"در حال نوشتن پاسخ به: {esc(arg.strip()[:200])}...", parse_mode=ZHTML)
-        answer = await llm_answer(arg.strip(), results)
+        await event.edit(f"✍️ {len(results)} نتیجه پیدا شد؛ دارم جواب را می‌نویسم...", parse_mode=ZHTML)
+        answer = await _llm_with_budget(q_ai, results)
+        if answer:
+            answer = await _ai_maybe_deepen(event, q_ai, results, answer)
+        logger.info("ai timing: search=%.1fs llm=%.1fs results=%d model=%s", t_search, time.monotonic() - t_ai0 - t_search, len(results), LLM_MODEL)
         if not answer:
             lines = [f"{i + 1}. {r['title']} - {r['url']}" for i, r in enumerate(results[:5])]
-            await event.edit(f"سوال: {arg.strip()}" + chr(10) + chr(10) + "پاسخ مدل ناموفق بود؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
+            await event.edit(f"سوال: {arg.strip()}" + chr(10) + chr(10) + "پاسخ مدل ناموفق بود (" + (LLM_LAST_ERROR or "جواب نداد") + ")؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
             return True
         text = answer.strip()
         if text.startswith("```"):
@@ -4007,7 +4725,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         if not reply_text:
             await event.edit("روی یک پیام متنی ریپلای کن.", parse_mode=ZHTML)
             return True
-        if not LLM_API_KEY:
+        if not _llm_configured():
             await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
             return True
         await event.edit("در حال خلاصه کردن پیام...", parse_mode=ZHTML)
@@ -4049,19 +4767,20 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         if not reply_text:
             await event.edit("روی یک پیام متنی ریپلای کن.", parse_mode=ZHTML)
             return True
-        if reply_kind == "rich":
-            return await handle_reply_rich(event, reply_text)
+        # FIX(01): `reply_kind` فقط داخل شاخه‌ی .ai تعریف می‌شود؛ اینجا
+        # UnboundLocalError می‌داد و .واقعی همیشه بی‌صدا می‌مرد. .واقعی فقط
+        # راستی‌آزمایی است، پس آن دو خط حذف شد.
         if not APIFY_TOKEN:
             await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
             return True
-        if not LLM_API_KEY:
+        if not _llm_configured():
             await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
             return True
-        await event.edit("در حال بررسی واقعی بودن پیام...", parse_mode=ZHTML)
-        fc_results = await apify_search(" ".join(reply_text.split())[:300])
+        await event.edit("🔎 دارم برای راستی‌آزمایی جستجو می‌کنم...", parse_mode=ZHTML)
+        fc_results, fc_note = await _ai_search_with_budget(" ".join(reply_text.split())[:300])
         if not fc_results:
             excerpt0 = " ".join(reply_text.split())[:200]
-            await event.edit("پیام بررسی‌شده: " + esc(excerpt0) + chr(10) + chr(10) + "برای بررسی، نتیجه سرچی پیدا نشد.", parse_mode=ZHTML)
+            await event.edit("پیام بررسی‌شده: " + esc(excerpt0) + chr(10) + chr(10) + "⚠️ راستی‌آزمایی بدون جستجو ممکن نیست و جستجو جواب نداد: " + esc(fc_note) + "." + chr(10) + "چند دقیقه دیگر دوباره بزن.", parse_mode=ZHTML)
             return True
         fc_prompt = (
             "You are a Persian fact-checker. Given a message/claim and web search results, judge it as: "
@@ -4085,7 +4804,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
             f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
             for name, (ch, did) in AI_EMOJI_MAP.items()
         )
-        fc_answer = await llm_answer(fc_question, fc_results, system_prompt_override=fc_prompt)
+        fc_answer = await _llm_with_budget(fc_question, fc_results, system_prompt_override=fc_prompt)
         if not fc_answer:
             lines = [f"{i + 1}. {r['title']} - {r['url']}" for i, r in enumerate(fc_results[:5])]
             await event.edit("پیام بررسی‌شده: " + " ".join(reply_text.split())[:200] + chr(10) + chr(10) + "بررسی مدل ناموفق بود؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
@@ -4094,7 +4813,261 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         await deliver_ai_answer(event, fc_answer, "پیام بررسی‌شده: " + excerpt, "<h2>بررسی واقعی بودن پیام</h2>", "<b>پیام بررسی‌شده:</b> " + esc(excerpt), fc_results)
         return True
 
-    if cmd in ("tts", "صوت"):
+    if cmd in ("makevoice", "ساخت‌ویس"):
+        parts = (arg or "").split()
+        if len(parts) < 2:
+            await event.edit(f"فرمت: <code>{p}makevoice نام صدا [احساس] [برچسب]</code> — مثال: <code>{p}makevoice هایمیا Leda بامزه هایمیا سنپای</code>. استفاده: <code>{p}tts هایمیا متن</code>", parse_mode=ZHTML)
+            return True
+        name, voice_tok = parts[0], parts[1]
+        if name.lower().startswith("tts") or name.isdigit() or name.lower() in TTS_VOICES or name.lower() in TTS_EMOTIONS:
+            await event.edit(f"نام «{esc(name)}» با دستور یا صدای آماده تداخل دارد؛ نام دیگری انتخاب کن.", parse_mode=ZHTML)
+            return True
+        v = TTS_VOICES.get(voice_tok) or TTS_VOICES.get(voice_tok.lower())
+        if not v:
+            await event.edit(f"صدای «{esc(voice_tok)}» در لیست جمینای نیست. با <code>{p}voices</code> لیست را ببین.", parse_mode=ZHTML)
+            return True
+        voice_code, voice_fa = v
+        rest = parts[2:]
+        emotion_name = "خنثی"
+        if rest:
+            emo = TTS_EMOTIONS.get(rest[0]) or TTS_EMOTIONS.get(rest[0].lower())
+            if emo:
+                emotion_name = emo[1]
+                rest = rest[1:]
+        label = " ".join(rest).strip() or voice_fa
+        db.data.setdefault("tts", {}).setdefault("custom", {})[name] = {
+            "voice": voice_code, "emotion": emotion_name, "label": label,
+        }
+        db.save()
+        await event.edit(f"ویس «{esc(label)}» ثبت شد: نام <code>{esc(name)}</code>، صدا <code>{esc(voice_code)}</code>، احساس {esc(emotion_name)}. استفاده: <code>{p}tts {esc(name)} متن</code>", parse_mode=ZHTML)
+        return True
+
+    if cmd in ("delvoice", "حذف‌ویس"):
+        name = (arg or "").split()[0] if (arg or "").split() else ""
+        custom = db.data.setdefault("tts", {}).setdefault("custom", {})
+        if name and name in custom:
+            del custom[name]
+            db.save()
+            await event.edit(f"ویس «{esc(name)}» حذف شد.", parse_mode=ZHTML)
+        else:
+            await event.edit(f"ویسی به نام «{esc(name)}» ثبت نشده است. لیست: <code>{p}ttslist</code>", parse_mode=ZHTML)
+        return True
+
+    if cmd == "settts":
+        parts = (arg or "").split()
+        if len(parts) < 2 or parts[0] not in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10"):
+            await event.edit(f"فرمت: <code>{p}settts 1 Puck شاد برچسب</code> — شماره فقط ۱ تا ۱۰، صدا از لیست آماده جمینای (<code>{p}voices</code>)، احساس اختیاری.", parse_mode=ZHTML)
+            return True
+        num, voice_tok = parts[0], parts[1]
+        v = TTS_VOICES.get(voice_tok) or TTS_VOICES.get(voice_tok.lower())
+        if not v:
+            await event.edit(f"صدای «{esc(voice_tok)}» در لیست جمینای نیست. با <code>{p}voices</code> لیست را ببین.", parse_mode=ZHTML)
+            return True
+        voice_code, voice_fa = v
+        rest = parts[2:]
+        emotion_name = "خنثی"
+        if rest:
+            emo = TTS_EMOTIONS.get(rest[0]) or TTS_EMOTIONS.get(rest[0].lower())
+            if emo:
+                emotion_name = emo[1]
+                rest = rest[1:]
+        label = " ".join(rest).strip() or voice_fa
+        db.data.setdefault("tts", {}).setdefault("presets", {})[num] = {
+            "voice": voice_code, "emotion": emotion_name, "label": label,
+        }
+        db.save()
+        await event.edit(f"پریست {num} ثبت شد: {esc(label)} — صدا <code>{esc(voice_code)}</code>، احساس {esc(emotion_name)}. استفاده: <code>{p}tts{num} متن</code>", parse_mode=ZHTML)
+        return True
+
+    if cmd in ("ttslist", "لیست‌صدا"):
+        presets = db.data.get("tts", {}).get("presets", {}) or {}
+        lines = ["<b>پریست‌های TTS</b>"]
+        for n in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10"):
+            pr = presets.get(n) or {}
+            lines.append(f"• <code>{p}tts{n}</code> — {esc(pr.get('label', ''))} (<code>{esc(pr.get('voice', ''))}</code>، {esc(pr.get('emotion', 'خنثی'))})")
+        custom = db.data.get("tts", {}).get("custom", {}) or {}
+        if custom:
+            lines.append("")
+            lines.append("<b>ویس‌های نام‌دار</b>")
+            for name, pr in custom.items():
+                lines.append(f"• <code>{p}tts {esc(name)}</code> — {esc(pr.get('label', ''))} (<code>{esc(pr.get('voice', ''))}</code>، {esc(pr.get('emotion', 'خنثی'))})")
+        lines.append("")
+        lines.append("ویس کلونینگ ندارد: صدا فقط از لیست آماده جمینای انتخاب می‌شود؛ نمونه صوتی نمی‌گیرد.")
+        lines.append(f"لیست کامل صداها: <code>{p}voices</code> — تغییر پریست: <code>{p}settts 1 Puck شاد برچسب</code> — ویس نام‌دار: <code>{p}makevoice نام صدا احساس برچسب</code>")
+        await event.edit("\n".join(lines), parse_mode=ZHTML)
+        return True
+
+    if cmd in ("voices", "صداها"):
+        female = sorted({code for code, fa in TTS_VOICES.values() if fa.startswith("زن")})
+        male = sorted({code for code, fa in TTS_VOICES.values() if fa.startswith("مرد")})
+        lines = [
+            "<b>صداهای آماده جمینای</b>",
+            f"زن: <code>{esc(', '.join(female))}</code>",
+            f"مرد: <code>{esc(', '.join(male))}</code>",
+            "",
+            f"استفاده: <code>{p}tts Puck شاد سلام</code> — یا پریست: <code>{p}tts1 سلام</code>",
+            "ویس کلونینگ ندارد؛ فقط همین نام‌ها قابل انتخاب‌اند.",
+        ]
+        await event.edit("\n".join(lines), parse_mode=ZHTML)
+        return True
+
+    if cmd in ("stt", "stts"):
+        # .stt: تایپ ویس ریپلای‌شده و فرستادن همان‌جا؛ .stts: فقط به سیو مسیج
+        silent = (cmd == "stts")
+        if not event.is_reply:
+            await event.edit(
+                "روی یک ویس/آدیو/ویدیو ریپلای کن. مثال: <code>.stt</code> — "
+                "برای فرستادن به سیو مسیج: <code>.stts</code>",
+                parse_mode=ZHTML,
+            )
+            return True
+        reply_msg = await event.get_reply_message()
+        if reply_msg is None:
+            await event.edit("پیام ریپلای‌شده پیدا نشد.", parse_mode=ZHTML)
+            return True
+        is_audio_like = bool(reply_msg.voice or reply_msg.audio or reply_msg.video or reply_msg.video_note)
+        if not is_audio_like:
+            try:
+                mime = (reply_msg.file.mime_type or "")
+            except Exception:
+                mime = ""
+            if not (mime.startswith("audio/") or mime.startswith("video/")):
+                await event.edit("پیام ریپلای‌شده ویس/آدیو/ویدیو نیست؛ روی ویس یا ویدیو ریپلای کن.", parse_mode=ZHTML)
+                return True
+        try:
+            size = reply_msg.file.size or 0
+        except Exception:
+            size = 0
+        if size > STT_MAX_MB * 1024 * 1024:
+            await event.edit(f"فایل بزرگ‌تر از {STT_MAX_MB} مگابایت را تایپ نمی‌کنم.", parse_mode=ZHTML)
+            return True
+        import shutil
+        import uuid
+
+        # درخواست معتبر رسید: پیام دستور را همان لحظه پاک کن؛
+        # متن بعدا به‌صورت پیام تازه فرستاده می‌شود.
+        try:
+            await event.delete()
+        except Exception:
+            pass
+
+        async def _stt_fail(text):
+            # پیام دستور پاک شده؛ خطا را هم به‌صورت پیام تازه بفرست
+            # (.stts: به سیو مسیج؛ .stt: همان‌جا، ریپلای روی ویس).
+            try:
+                if silent:
+                    await user_client.send_message("me", text, parse_mode=ZHTML)
+                else:
+                    await user_client.send_message(
+                        event.chat_id, text, parse_mode=ZHTML,
+                        reply_to=event.reply_to_msg_id if event.is_reply else None,
+                    )
+            except Exception:
+                pass
+
+        tmpdir = DOWNLOAD_DIR / "stt" / uuid.uuid4().hex[:12]
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        # FIX(09): قبلاً بعد از پاک شدن دستور تا آخر کار هیچ نشانه‌ای نبود
+        # (کاربر فکر می‌کرد بات ول کرده). پیام وضعیت در Saved Messages تا
+        # طرف مقابل چیزی نبیند؛ آخر کار پاک می‌شود.
+        stt_status = None
+        try:
+            stt_status = await user_client.send_message("me", "🎧 دارم ویس را تایپ می‌کنم... (دانلود)")
+        except Exception:
+            stt_status = None
+
+        async def _stt_progress(text):
+            if stt_status is None:
+                return
+            try:
+                await stt_status.edit(text)
+            except Exception:
+                pass
+
+        try:
+            src_path = tmpdir / "input"
+            # download_media ممکن است پسوند فایل را به مسیر اضافه کند
+            # (مثلا input.ogg)؛ پس مسیر واقعی برگشتی را استفاده کن.
+            downloaded = await reply_msg.download_media(file=str(src_path))
+            src_path = Path(downloaded) if downloaded else src_path
+            logger.info("stt download -> %s", src_path)
+            if not src_path.exists() or src_path.stat().st_size == 0:
+                await _stt_fail("دانلود مدیا ناموفق بود.")
+                return True
+            await _stt_progress("🎧 دارم ویس را تایپ می‌کنم... (آماده‌سازی صدا)")
+            try:
+                # FIX(09): ffmpeg (تا ۲×۶۰۰ ثانیه) قبلاً روی همان thread حلقه‌ی
+                # رویداد اجرا می‌شد و کل بات (همه‌ی دستورها و هندلرها) قفل می‌شد.
+                chunks = await asyncio.to_thread(_stt_split_audio, src_path, tmpdir)
+            except RuntimeError as e:
+                await _stt_fail(f"{esc(e)}")
+                return True
+            except FileNotFoundError:
+                await _stt_fail("ffmpeg روی سرور نصب نیست.")
+                return True
+            parts = []
+            for i, chunk in enumerate(chunks):
+                await _stt_progress(f"🎧 دارم ویس را تایپ می‌کنم... (بخش {i + 1} از {len(chunks)})")
+                text, err = await gemini_stt_chunk(chunk)
+                if err:
+                    await _stt_fail(f"تایپ ناموفق بود: {esc(err)}")
+                    return True
+                if text:
+                    parts.append(text)
+            transcript = "\n".join(parts).strip()
+            if not transcript:
+                await _stt_fail("چیزی برای تایپ پیدا نشد (صدا خالی بود؟).")
+                return True
+            header = ""
+            if silent:
+                try:
+                    sender = await reply_msg.get_sender()
+                    sname = (getattr(sender, "first_name", "") or "").strip()
+                    if getattr(sender, "last_name", ""):
+                        sname = (sname + " " + sender.last_name).strip()
+                    sname = sname or "ناشناس"
+                    chat_title = getattr(event.chat, "title", None) or "چت خصوصی"
+                    header = f"تایپ ویس {sname} — {chat_title}\n\n"
+                except Exception:
+                    header = ""
+            if len(transcript) <= 4000:
+                if silent:
+                    await user_client.send_message("me", header + transcript)
+                else:
+                    await user_client.send_message(
+                        event.chat_id, transcript,
+                        reply_to=event.reply_to_msg_id if event.is_reply else None,
+                    )
+            else:
+                txt_path = tmpdir / "transcript.txt"
+                txt_path.write_text(header + transcript, encoding="utf-8")
+                preview = transcript[:3500] + "\n\n— متن کامل در فایل پیوست."
+                if silent:
+                    await user_client.send_file("me", str(txt_path), caption=header.strip() or "متن کامل ویس")
+                else:
+                    await user_client.send_message(
+                        event.chat_id, preview,
+                        reply_to=event.reply_to_msg_id if event.is_reply else None,
+                    )
+                    await user_client.send_file(
+                        event.chat_id, str(txt_path),
+                        caption="متن کامل ویس",
+                        reply_to=event.reply_to_msg_id if event.is_reply else None,
+                    )
+        except Exception as e:
+            logger.info("stt failed (%s)", type(e).__name__)
+            await _stt_fail(f"خطا در تایپ: <code>{esc(e)}</code>")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            logger.info("stt cleanup: removed tmpdir %s", tmpdir)
+            if stt_status is not None:
+                try:
+                    await stt_status.delete()
+                except Exception:
+                    pass
+        return True
+
+    if cmd in ("tts", "صوت") or (cmd.startswith("tts") and cmd[3:].isdigit() and 1 <= int(cmd[3:]) <= 10):
         reply_text = ""
         if event.is_reply:
             rm = await event.get_reply_message()
@@ -4102,11 +5075,25 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                 reply_text = (rm.text or rm.message or "").strip()
         arg_s = (arg or "").strip()
         tokens = arg_s.split()
-        voice = "Charon"
-        voice_name = "مرد"
-        emotion_style = ""
-        emotion_name = "خنثی"
+        preset_no = cmd[3:] if cmd.startswith("tts") and cmd[3:].isdigit() and 1 <= int(cmd[3:]) <= 10 else ""
+        if preset_no:
+            preset = _tts_preset(preset_no)
+            voice = preset["voice"]
+            voice_name = preset["label"] or _tts_voice_fa(voice)
+            emotion_name = preset["emotion"] or "خنثی"
+            emotion_style = (TTS_EMOTIONS.get(emotion_name) or ("", "خنثی"))[0]
+        else:
+            voice = "Charon"
+            voice_name = "مرد"
+            emotion_style = ""
+            emotion_name = "خنثی"
         idx = 0
+        if idx < len(tokens):
+            cv = _tts_custom(tokens[idx])
+            if cv:
+                voice, voice_name = cv["voice"], cv["label"] or _tts_voice_fa(cv["voice"])
+                emotion_style, emotion_name = (TTS_EMOTIONS.get(cv["emotion"]) or ("", "خنثی"))
+                idx += 1
         if idx < len(tokens):
             v = TTS_VOICES.get(tokens[idx]) or TTS_VOICES.get(tokens[idx].lower())
             if v:
@@ -4131,9 +5118,9 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         if len(text_to_speak) > TTS_MAX_CHARS:
             await event.edit(f"متن خیلی طولانی است، حداکثر {TTS_MAX_CHARS} کاراکتر.", parse_mode=ZHTML)
             return True
-        is_copy_dest = bool(TTS_COPY_CHAT_ID) and (event.chat_id == TTS_COPY_CHAT_ID)
+        is_copy_dest = (event.chat_id == TTS_COPY_CHAT_ID)
         status_msg = None
-        if TTS_COPY_CHAT_ID and not is_copy_dest:
+        if not is_copy_dest:
             try:
                 status_msg = await user_client.send_message(TTS_COPY_CHAT_ID, f"دارم آماده‌اش می‌کنم... صدای {voice_name}، احساس {emotion_name}")
             except Exception:
@@ -4143,7 +5130,24 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
             await event.delete()
         except Exception:
             pass
-        ogg_path, tts_err = await gemini_tts_ogg(text_to_speak, emotion_style, voice)
+        async def _tts_progress(n, total, reason):
+            if status_msg is None:
+                return
+            try:
+                await status_msg.edit(
+                    f"دارم آماده‌اش می‌کنم... صدای {voice_name}، احساس {emotion_name}\n"
+                    f"↻ {reason or 'کلید قبلی جواب نداد'}؛ دارم کلید بعدی را امتحان می‌کنم ({n} از {total})"
+                )
+            except Exception:
+                pass
+
+        # FIX(08): هر استثنا اینجا قبلاً پیام «دارم آماده‌اش می‌کنم...» را برای
+        # همیشه نگه می‌داشت (پیام دستور هم پاک شده بود).
+        try:
+            ogg_path, tts_err = await gemini_tts_ogg(text_to_speak, emotion_style, voice, progress=_tts_progress)
+        except Exception as e:
+            logger.exception("tts crashed")
+            ogg_path, tts_err = None, f"خطای داخلی ({type(e).__name__})"
         if not ogg_path:
             err_text = f"ساخت صوت ناموفق بود: {esc(tts_err or 'خطای نامشخص')}"
             if status_msg is not None:
@@ -4158,7 +5162,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
                     pass
             return True
         try:
-            if TTS_COPY_CHAT_ID and not is_copy_dest:
+            if not is_copy_dest:
                 await user_client.send_file(TTS_COPY_CHAT_ID, str(ogg_path), voice_note=True)
             await user_client.send_file(
                 event.chat_id, str(ogg_path), voice_note=True,
@@ -4184,6 +5188,7 @@ async def ketaself_v3_commands(event, cmd: str, arg: str) -> bool:
         finally:
             try:
                 ogg_path.unlink(missing_ok=True)
+                logger.info("tts cleanup: deleted %s", ogg_path)
                 ogg_path.parent.rmdir()
             except Exception:
                 pass
@@ -4543,6 +5548,49 @@ async def v3_watch_album(event):
 
 @user_client.on(events.NewMessage(outgoing=True))
 async def outgoing_commands_handler(event: events.NewMessage.Event):
+    """FIX(02): تور ایمنی. قبلاً هر استثنا داخل یک دستور، پیام وضعیت
+    («در حال جستجو...»، «دارم آماده‌اش می‌کنم...») را برای همیشه همان‌جا
+    نگه می‌داشت و فقط در لاگ Telethon دیده می‌شد. حالا خطا به فارسی روشن
+    روی همان پیام (یا اگر پاک شده، به‌صورت پیام تازه) نشان داده می‌شود."""
+    try:
+        await _outgoing_commands_impl(event)
+    except FloodWaitError as fw:
+        logger.warning("command hit FloodWait %ss; not retrying", fw.seconds)
+    except MessageNotModifiedError:
+        pass
+    except Exception as e:
+        logger.exception("command crashed")
+        # فقط برای پیام‌های دستوری؛ پیام عادی کاربر هرگز با متن خطا ادیت نشود.
+        if (getattr(event, "raw_text", "") or "").startswith(db.data.get("prefix", ".")):
+            await _report_command_error(event, e)
+
+
+def _command_label(event) -> str:
+    raw = (getattr(event, "raw_text", "") or "").strip()
+    return (raw.split(maxsplit=1)[0] if raw else "")[:32]
+
+
+async def _report_command_error(event, err) -> None:
+    label = _command_label(event)
+    text = (
+        f"⚠️ دستور <code>{esc(label)}</code> وسط کار متوقف شد.\n"
+        f"علت: <code>{esc(type(err).__name__)}: {esc(str(err)[:300])}</code>\n"
+        "اگر تکرار شد، همین پیام را برای عیب‌یابی نگه دار."
+    )
+    try:
+        await event.edit(text, parse_mode=ZHTML)
+        return
+    except Exception:
+        pass
+    try:
+        await user_client.send_message(event.chat_id, text, parse_mode=ZHTML)
+    except Exception:
+        logger.warning("could not report command error to chat")
+
+
+async def _outgoing_commands_impl(event):
+    global LAST_OUTGOING_TS
+    LAST_OUTGOING_TS = time.time()
     raw_text = event.raw_text or ""
     p = db.data["prefix"]
 
@@ -4570,7 +5618,7 @@ async def outgoing_commands_handler(event: events.NewMessage.Event):
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
 
-        if await ketaself_v3_commands(event, cmd, arg):
+        if await zeroself_v3_commands(event, cmd, arg):
             return
 
         # --- PING & STATUS ---
@@ -4981,7 +6029,7 @@ async def incoming_message_handler(event: events.NewMessage.Event):
             file_size = getattr(getattr(event.media, "document", None), "size", 0) or 0
             if file_size < 15 * 1024 * 1024:  # Under 15MB
                 try:
-                    media_Backup_path = await user_client.download_media(event.message, file=DOWNLOAD_DIR)
+                    media_Backup_path = await user_client.download_media(event.message, file=ANTIDELETE_DIR)
                 except Exception:
                     media_Backup_path = None
 
@@ -4990,7 +6038,8 @@ async def incoming_message_handler(event: events.NewMessage.Event):
             "sender_name": sender_name,
             "text": event.raw_text or "[مدیا / فایل]",
             "media_path": media_Backup_path,
-            "time": datetime.now().strftime("%H:%M:%S"),
+            "time": _now_local().strftime("%H:%M:%S"),
+            "ts": time.time(),
             "is_private": event.is_private
         }
         if len(MESSAGE_CACHE) > 1500:
@@ -4999,6 +6048,20 @@ async def incoming_message_handler(event: events.NewMessage.Event):
             if old_item and old_item.get("media_path") and os.path.exists(old_item["media_path"]):
                 try:
                     os.remove(old_item["media_path"])
+                    logger.info("anti-delete cache full, evicted %s", old_item["media_path"])
+                except OSError:
+                    pass
+        # Auto-delete cached media older than 7 days: the file is only
+        # needed to restore a deleted message; after a week the entry is
+        # dropped and its file removed so downloads/ does not fill up.
+        # (Entries from before this change have no 'ts' and are kept.)
+        _now = time.time()
+        for _ck, _cv in list(MESSAGE_CACHE.items()):
+            if _cv.get("media_path") and _now - _cv.get("ts", _now) > 7 * 24 * 3600:
+                MESSAGE_CACHE.pop(_ck, None)
+                try:
+                    os.remove(_cv["media_path"])
+                    logger.info("anti-delete cache expired (>7d), deleted %s", _cv["media_path"])
                 except OSError:
                     pass
 
@@ -5047,7 +6110,7 @@ async def incoming_message_handler(event: events.NewMessage.Event):
                     f"👤 <b>نام:</b> <code>{esc(sender_name)}</code>\n"
                     f"🆔 <b>آیدی عددی:</b> <code>{sender_id}</code>\n"
                     f"💬 <b>متن پیام:</b> <code>{esc(event.raw_text or '[مدیا]')}</code>\n"
-                    f"📅 <b>زمان:</b> <code>{get_jalali_date()} - {datetime.now().strftime('%H:%M:%S')}</code>"
+                    f"📅 <b>زمان:</b> <code>{get_jalali_date()} - {_now_local().strftime('%H:%M:%S')}</code>"
                     "</blockquote>"
                 )
                 await user_client.send_message("me", warn_html, parse_mode=ZHTML)
@@ -5076,7 +6139,7 @@ async def incoming_message_handler(event: events.NewMessage.Event):
                 return
 
         # 4e. Smart Secretary (منشی خودکار)
-        if db.data["secretary"]["enabled"] and sender and not is_bot:
+        if db.data["secretary"]["enabled"] and sender and not is_bot and not _owner_recently_active():
             now = time.time()
             last_sent = SECRETARY_MEMORY.get(sender_id, 0)
             if now - last_sent >= db.data["secretary"]["cooldown_sec"]:
@@ -5097,35 +6160,121 @@ async def incoming_message_handler(event: events.NewMessage.Event):
 
 NOTIFY_CHANNEL_ID = -1004319876616  # Anti-Delete / Anti-Edit logs go here, not Saved Messages
 
+# FIX(11): گزارش‌های ضدحذف/ضدویرایش زیر چتر FloodWait. قبلاً هر پیام حذف‌شده
+# یک send جدا بود، بدون try؛ پاک شدن یک تاریخچه‌ی ۲۰۰ پیامی = ۲۰۰ ارسال پشت هم
+# (همان ۷۳۶ FloodWait در ۲ ساعتِ ۷ نوامبر).
+_NOTIFY_FLOOD_UNTIL = 0.0
+_NOTIFY_SKIPPED = 0
+ANTIDELETE_MAX_MEDIA_PER_EVENT = 10
+
+
+async def _notify_send(factory) -> bool:
+    global _NOTIFY_FLOOD_UNTIL, _NOTIFY_SKIPPED
+    if time.time() < _NOTIFY_FLOOD_UNTIL:
+        _NOTIFY_SKIPPED += 1
+        return False
+    try:
+        await factory()
+        return True
+    except FloodWaitError as fw:
+        _NOTIFY_FLOOD_UNTIL = time.time() + fw.seconds + 5
+        _NOTIFY_SKIPPED += 1
+        logger.warning("anti-delete/edit report hit FloodWait %ss; skipping reports until then", fw.seconds)
+        return False
+    except Exception as e:
+        logger.warning("anti-delete/edit report failed (%s)", type(e).__name__)
+        return False
+
+
+def _antidelete_matches(event_chat_id, deleted_ids):
+    """FIX(11): قبلاً chat_id رویداد نادیده گرفته می‌شد و فقط msg_id مقایسه
+    می‌شد؛ آیدی پیام در سوپرگروه/کانال مستقل از پی‌وی است، پس حذف پیام #500
+    در یک سوپرگروه می‌توانست پیام #500 یک پی‌وی را «حذف‌شده» گزارش کند.
+    حذف در پی‌وی/گروه معمولی chat_id ندارد (None) و فقط با آن‌ها جفت می‌شود."""
+    ids = set(deleted_ids or [])
+    out = []
+    for (chat_id, mid), info in list(MESSAGE_CACHE.items()):
+        if mid not in ids:
+            continue
+        if event_chat_id is not None:
+            if chat_id != event_chat_id:
+                continue
+        elif str(chat_id).startswith("-100"):
+            continue
+        out.append(((chat_id, mid), info))
+    out.sort(key=lambda kv: kv[0][1])
+    return out
+
+
+def _antidelete_block(info) -> str:
+    return (
+        f"👤 <b>فرستنده:</b> <a href='tg://user?id={info['sender_id']}'>{esc(info['sender_name'])}</a> (<code>{info['sender_id']}</code>)\n"
+        f"⏰ <b>ساعت ارسال:</b> <code>{info['time']}</code>\n"
+        f"📝 <b>محتوای حذف‌شده:</b>\n<code>{esc(info['text'])}</code>"
+    )
+
+
 @user_client.on(events.MessageDeleted)
 async def message_deleted_handler(event: events.MessageDeleted.Event):
-    for msg_id in event.deleted_ids:
-        for (chat_id, cached_msg_id), info in list(MESSAGE_CACHE.items()):
-            if cached_msg_id == msg_id:
-                if info["is_private"] and not db.data["backup"]["anti_delete_pv"]:
-                    continue
-                if not info["is_private"] and not db.data["backup"]["anti_delete_groups"]:
-                    continue
-
-                log_html = (
-                    "🗑 <b>گزارش حذف پیام (Anti-Delete)</b>\n"
-                    "<blockquote>"
-                    f"👤 <b>فرستنده:</b> <a href='tg://user?id={info['sender_id']}'>{esc(info['sender_name'])}</a> (<code>{info['sender_id']}</code>)\n"
-                    f"⏰ <b>ساعت ارسال:</b> <code>{info['time']}</code>\n"
-                    f"📝 <b>محتوای حذف‌شده:</b>\n<code>{esc(info['text'])}</code>"
-                    "</blockquote>"
-                )
-                media_path = info.get("media_path")
-                if media_path and os.path.exists(media_path):
-                    await user_client.send_file(NOTIFY_CHANNEL_ID, media_path, caption=log_html, parse_mode=ZHTML)
-                    try:
-                        os.remove(media_path)
-                    except OSError:
-                        pass
-                else:
-                    await user_client.send_message(NOTIFY_CHANNEL_ID, log_html, parse_mode=ZHTML)
-
-                MESSAGE_CACHE.pop((chat_id, cached_msg_id), None)
+    matches = []
+    for key, info in _antidelete_matches(getattr(event, "chat_id", None), event.deleted_ids):
+        if info["is_private"] and not db.data["backup"]["anti_delete_pv"]:
+            continue
+        if not info["is_private"] and not db.data["backup"]["anti_delete_groups"]:
+            continue
+        matches.append((key, info))
+    if not matches:
+        return
+    text_only, media_items = [], []
+    for key, info in matches:
+        MESSAGE_CACHE.pop(key, None)
+        mp = info.get("media_path")
+        if mp and os.path.exists(mp):
+            media_items.append(info)
+        else:
+            text_only.append(info)
+    skipped_media = media_items[ANTIDELETE_MAX_MEDIA_PER_EVENT:]
+    media_items = media_items[:ANTIDELETE_MAX_MEDIA_PER_EVENT]
+    for info in media_items:
+        caption = "🗑 <b>گزارش حذف پیام (Anti-Delete)</b>\n<blockquote>" + _antidelete_block(info) + "</blockquote>"
+        if len(caption) > 1000:
+            # کپشن مدیا سقف ۱۰۲۴ دارد؛ بریدن HTML تگ‌ها را می‌شکند → متن جدا.
+            caption = "🗑 <b>گزارش حذف پیام (Anti-Delete)</b> — متن کامل در پیام بعدی"
+            text_only.append(info)
+        mp = info["media_path"]
+        sent = await _notify_send(lambda: user_client.send_file(NOTIFY_CHANNEL_ID, mp, caption=caption, parse_mode=ZHTML))
+        if not sent:
+            # REVIEW FIX (Muse, 2026-11-22): Opus deleted the file even when the
+            # send was skipped (FloodWait) — the restore would be lost forever.
+            # Keep the file; the 7-day janitor cleans it up.
+            logger.warning("anti-delete: kept %s, send was skipped", mp)
+            continue
+        try:
+            os.remove(mp)
+            logger.info("anti-delete: deleted %s after restore-send", mp)
+        except OSError:
+            pass
+    for info in skipped_media:
+        text_only.append(dict(info, text=f"{info['text']} [مدیا؛ به خاطر حذف دسته‌جمعی ارسال نشد]"))
+        try:
+            os.remove(info["media_path"])
+        except OSError:
+            pass
+    if not text_only:
+        return
+    # یک پیام برای همه‌ی متن‌ها (تکه‌های ≤۳۵۰۰ کاراکتر) به‌جای یک پیام برای هر حذف
+    header = "🗑 <b>گزارش حذف پیام (Anti-Delete)</b>" + (f" — {len(text_only)} پیام" if len(text_only) > 1 else "") + "\n"
+    chunk = header
+    for info in text_only:
+        block = "<blockquote>" + _antidelete_block(info) + "</blockquote>\n"
+        if len(chunk) + len(block) > 3500 and chunk != header:
+            body = chunk
+            await _notify_send(lambda: user_client.send_message(NOTIFY_CHANNEL_ID, body, parse_mode=ZHTML))
+            chunk = header
+        chunk += block
+    if chunk != header:
+        body = chunk
+        await _notify_send(lambda: user_client.send_message(NOTIFY_CHANNEL_ID, body, parse_mode=ZHTML))
 
 
 @user_client.on(events.MessageEdited(incoming=True))
@@ -5143,7 +6292,7 @@ async def message_edited_handler(event: events.MessageEdited.Event):
             f"🟢 <b>متن جدید:</b> <code>{esc(new_text)}</code>"
             "</blockquote>"
         )
-        await user_client.send_message(NOTIFY_CHANNEL_ID, log_html, parse_mode=ZHTML)
+        await _notify_send(lambda: user_client.send_message(NOTIFY_CHANNEL_ID, log_html, parse_mode=ZHTML))
         old_info["text"] = new_text
 
 
@@ -5157,7 +6306,7 @@ async def profile_clock_loop():
     bio_index = 0
     while True:
         try:
-            now_min = datetime.now().strftime("%H:%M")
+            now_min = _now_local().strftime("%H:%M")
             prof = db.data["profile"]
 
             if now_min != last_minute:
@@ -5193,6 +6342,31 @@ async def profile_clock_loop():
         await asyncio.sleep(20)
 
 
+def _antidelete_janitor_once(max_age_days: float = 7, now: Optional[float] = None) -> int:
+    """فقط فایل‌های داخل downloads/antidelete قدیمی‌تر از ۷ روز. هیچ جای دیگری را لمس نمی‌کند."""
+    now = now or time.time()
+    removed = 0
+    for f in ANTIDELETE_DIR.glob("*"):
+        try:
+            if f.is_file() and now - f.stat().st_mtime > max_age_days * 86400:
+                f.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+async def antidelete_janitor_loop():
+    while True:
+        try:
+            n = await asyncio.to_thread(_antidelete_janitor_once)
+            if n:
+                logger.info("anti-delete janitor removed %d file(s) older than 7 days", n)
+        except Exception as e:
+            logger.warning(f"anti-delete janitor warning: {e}")
+        await asyncio.sleep(3600)
+
+
 async def auto_message_loop():
     """Periodically sends scheduled messages to target chats with FloodWait handling."""
     while True:
@@ -5218,6 +6392,39 @@ async def auto_message_loop():
 # ==============================================================================
 # 9. MAIN ENTRYPOINT
 # ==============================================================================
+
+def _backoff_delay(attempt: int, base: float = 2.0, cap: float = 300.0, rnd=None) -> float:
+    """FIX(10): 2, 4, 8, ... تا ۳۰۰ ثانیه، با jitter ۵۰٪ تا ۱۰۰٪."""
+    import random
+    r = (rnd if rnd is not None else random.random)()
+    d = min(cap, base * (2 ** min(max(attempt, 0), 16)))
+    return d * (0.5 + 0.5 * r)
+
+
+async def _supervise_client(client, name: str, sleep=asyncio.sleep, stable_after: float = 300.0):
+    """تا ابد وصل نگه دار؛ هر قطعی = صبر با backoff نمایی و connect دوباره
+    در همین پروسه (نه نمونه‌ی دوم، پس قانون «یک سشن، یک جا» حفظ می‌شود)."""
+    attempt = 0
+    while True:
+        t_up = time.monotonic()
+        try:
+            await client.run_until_disconnected()
+            reason = "disconnected"
+        except Exception as e:
+            reason = type(e).__name__
+        if time.monotonic() - t_up >= stable_after:
+            attempt = 0
+        delay = _backoff_delay(attempt)
+        attempt += 1
+        logger.warning("%s connection lost (%s); reconnecting in %.0fs (attempt %d)", name, reason, delay, attempt)
+        await sleep(delay)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.error("%s session is no longer authorized; will keep retrying slowly", name)
+        except Exception as e:
+            logger.warning("%s reconnect failed (%s)", name, type(e).__name__)
+
 
 async def main():
     global OWNER_ID, BOT_USERNAME, ACCOUNT_PREMIUM
@@ -5249,10 +6456,11 @@ async def main():
 
     asyncio.create_task(profile_clock_loop())
     asyncio.create_task(auto_message_loop())
+    asyncio.create_task(antidelete_janitor_loop())
 
     await asyncio.gather(
-        user_client.run_until_disconnected(),
-        bot_client.run_until_disconnected()
+        _supervise_client(user_client, "user"),
+        _supervise_client(bot_client, "helper-bot"),
     )
 
 
