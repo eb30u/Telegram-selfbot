@@ -3,6 +3,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY ketaself.py .
+COPY ketaself.py rich_extras.py .
 ENV DATA_DIR=/data PYTHONUNBUFFERED=1
 CMD ["python", "ketaself.py"]
