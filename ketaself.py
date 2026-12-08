@@ -35,7 +35,7 @@ Setup:
 1. Obtain API_ID and API_HASH from https://my.telegram.org
 2. Create a helper bot via @BotFather, copy BOT_TOKEN, and enable Inline Mode (/setinline).
 3. Configure via .env file or edit the variables below, then run:
-   python3 zero_selfbot.py
+   python3 ketaself.py
 """
 
 import os
@@ -48,6 +48,7 @@ import ast
 import operator
 import asyncio
 import logging
+import shutil
 import uuid
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -269,15 +270,22 @@ def _now_local() -> datetime:
         return datetime.now()
     return datetime.now(BOT_TZ).replace(tzinfo=None)
 
-API_ID = int(os.getenv("API_ID", "12345678"))                    # From https://my.telegram.org
-API_HASH = os.getenv("API_HASH", "your_api_hash_here")           # From https://my.telegram.org
-BOT_TOKEN = os.getenv("BOT_TOKEN", "your_helper_bot_token_here") # From @BotFather
+def _clean_env(name: str, default: str = "") -> str:
+    val = os.getenv(name, "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    return val or default
 
-APIFY_TOKEN = os.getenv("APIFY_TOKEN", "")
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
+
+_RAW_API_ID = _clean_env("API_ID")
+API_ID = int(_RAW_API_ID) if _RAW_API_ID.isdigit() else 12345678  # From https://my.telegram.org
+API_HASH = _clean_env("API_HASH", "your_api_hash_here")           # From https://my.telegram.org
+BOT_TOKEN = _clean_env("BOT_TOKEN", "your_helper_bot_token_here") # From @BotFather
+
+APIFY_TOKEN = _clean_env("APIFY_TOKEN")
+LLM_API_KEY = _clean_env("LLM_API_KEY")
+LLM_MODEL = _clean_env("LLM_MODEL")
+LLM_BASE_URL = _clean_env("LLM_BASE_URL")
 
 # --- Railway deploy (2026-11-07): DATA_DIR + shared Gemini pool ---
 # DATA_DIR: Railway Volume mount (e.g. /data). Sessions + config + downloads
@@ -310,12 +318,25 @@ def _gemini_parse_keys(raw):
     return seen
 
 
-GEMINI_KEYS = _gemini_parse_keys(os.getenv("GEMINI_API_KEYS", ""))
+_RAW_GEMINI_KEYS = _gemini_parse_keys(os.getenv("GEMINI_API_KEYS", ""))
+GEMINI_KEYS = list(_RAW_GEMINI_KEYS)
 if GEMINI_KEYS and not (GEMINI_KEYS_MIN <= len(GEMINI_KEYS) <= GEMINI_KEYS_MAX):
     logger.warning("GEMINI_API_KEYS has %d keys (allowed %d-%d); extra keys ignored", len(GEMINI_KEYS), GEMINI_KEYS_MIN, GEMINI_KEYS_MAX)
     GEMINI_KEYS = GEMINI_KEYS[:GEMINI_KEYS_MAX]
 if not GEMINI_KEYS and LLM_API_KEY:
     GEMINI_KEYS = [LLM_API_KEY]
+
+
+def _resolve_llm_provider(raw_provider: str, base_url: str, has_gemini_keys: bool) -> str:
+    raw = (raw_provider or "").strip()
+    if raw:
+        return raw
+    if (base_url or "").strip() and not has_gemini_keys:
+        return "openai"
+    return "gemini"
+
+
+LLM_PROVIDER = _resolve_llm_provider(os.getenv("LLM_PROVIDER", ""), LLM_BASE_URL, bool(_RAW_GEMINI_KEYS))
 
 
 def _gemini_next_key():
@@ -402,7 +423,7 @@ def _llm_configured() -> bool:
     """FIX(05): قبلاً همه‌جا `if not LLM_API_KEY` چک می‌شد؛ با استخر
     GEMINI_API_KEYS و بدون LLM_API_KEY (کلید رله‌ی قدیمی)، .ai/.خلاصه/.ریچ
     می‌گفتند «کلید تنظیم نشده» در حالی که ۱۱ کلید سالم بود."""
-    if (LLM_PROVIDER or "openai").strip().lower() == "gemini":
+    if (LLM_PROVIDER or "gemini").strip().lower() == "gemini":
         return bool(GEMINI_KEYS or LLM_API_KEY)
     return bool(LLM_API_KEY)
 
@@ -413,9 +434,18 @@ def gemini_pool_health() -> Tuple[int, int]:
     return healthy, len(GEMINI_KEYS)
 
 
-# Telegram MTProto proxy: laptop (Iran) needs SOCKS on 10812; Railway has
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
+# Telegram MTProto proxy: laptop (Iran) needs SOCKS on 10812; Railway/Docker has
 # direct internet, so no proxy when RAILWAY_ENVIRONMENT is set or NO_PROXY=1.
-_TG_PROXY = None if (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1") else ("socks5", "127.0.0.1", int(os.getenv("TELEGRAM_PROXY_PORT", "10812")))
+_PROXY_DISABLED = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1")
+_TG_PROXY_HOST = _clean_env("TELEGRAM_PROXY_HOST", "127.0.0.1")
+_TG_PROXY = None if _PROXY_DISABLED else ("socks5", _TG_PROXY_HOST, _env_int("TELEGRAM_PROXY_PORT", 10812))
 _TG_SESSION_DIR = DATA_DIR if os.getenv("DATA_DIR") else Path(".")
 
 
@@ -427,10 +457,10 @@ def _socks_proxy_url(default_port: int = 10808) -> Optional[str]:
     _TG_PROXY: اگر NO_PROXY=1 یا RAILWAY_ENVIRONMENT بود، پروکسی خاموش."""
     if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1":
         return None
-    try:
-        port = int(os.getenv("SOCKS_PROXY_PORT", str(default_port)))
-    except ValueError:
-        port = default_port
+    explicit = _clean_env("HTTP_PROXY_URL")
+    if explicit:
+        return explicit
+    port = _env_int("SOCKS_PROXY_PORT", default_port)
     return f"socks5://127.0.0.1:{port}"
 
 
@@ -438,9 +468,22 @@ def _ytdlp_proxy_args() -> List[str]:
     url = _socks_proxy_url()
     return ["--proxy", url] if url else []
 
+
+def _find_node_binary() -> Optional[str]:
+    """Locate a Node.js binary for yt-dlp JS runtimes without hardcoding one user path."""
+    env_node = _clean_env("NODE_PATH")
+    if env_node and Path(env_node).exists():
+        return env_node
+    which_node = shutil.which("node")
+    if which_node:
+        return which_node
+    legacy = Path("/home/imyou/node22/bin/node")
+    return str(legacy) if legacy.exists() else None
+
+
 # /start attribution on the helper bot ("made by" + GitHub link).
-MAKER_NAME = os.getenv("MAKER_NAME", "achhlhzadh9-ctrl")
-MAKER_GITHUB_URL = os.getenv("MAKER_GITHUB_URL", "https://github.com/achhlhzadh9-ctrl")
+MAKER_NAME = os.getenv("MAKER_NAME", "eb30u")
+MAKER_GITHUB_URL = os.getenv("MAKER_GITHUB_URL", "https://github.com/eb30u")
 START_TIME = time.time()
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -596,13 +639,6 @@ db = ConfigManager(DB_PATH)
 # Sessions: on Railway supply StringSession strings via SESSION_STRING /
 # HELPER_SESSION_STRING — no session-file upload needed. Without them, local
 # .session files under DATA_DIR are used (laptop behaviour).
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)) or default)
-    except ValueError:
-        return default
-
-
 # FIX(10): Telethon پیش‌فرض retry_delay=1 ثانیه بدون backoff دارد؛ با اینترنت
 # قطع (DNS فوری خطا می‌دهد) دو کلاینت پشت هم تلاش می‌کردند و بعد از تمام شدن
 # retryها پروسه می‌مرد، systemd بعد از ۳۰ ثانیه دوباره کل استارت (get_dialogs و...)
@@ -616,12 +652,20 @@ _TG_CLIENT_KW = dict(
 
 def _make_client(session_name: str, session_string: str) -> TelegramClient:
     if session_string:
-        return TelegramClient(StringSession(session_string), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
+        try:
+            session = StringSession(session_string)
+        except Exception as exc:
+            raise SystemExit(
+                f"Invalid session string for {session_name}: check SESSION_STRING / HELPER_SESSION_STRING."
+            ) from exc
+        return TelegramClient(session, API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
     return TelegramClient(str(_TG_SESSION_DIR / session_name), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
 
 
-user_client = _make_client("zeroself_user", os.getenv("SESSION_STRING", "").strip())
-bot_client = _make_client("zeroself_helper", os.getenv("HELPER_SESSION_STRING", "").strip())
+SESSION_STRING = _clean_env("SESSION_STRING")
+HELPER_SESSION_STRING = _clean_env("HELPER_SESSION_STRING")
+user_client = _make_client("zeroself_user", SESSION_STRING)
+bot_client = _make_client("zeroself_helper", HELPER_SESSION_STRING)
 # Rich HTML (bold, code, quotes, spoilers, custom emoji) is the default for both clients.
 # Individual calls can still pass formatting_entities for Telegram-native entities.
 user_client.parse_mode = ZHTML
@@ -2348,8 +2392,8 @@ async def search_music_list(query: str, n: int = 5):
         "--print", "%(id)s	%(title)s	%(duration_string)s	%(duration)s",
         f"ytsearch{n + 4}:{query}",
     ]
-    node = Path("/home/imyou/node22/bin/node")
-    if node.exists():
+    node = _find_node_binary()
+    if node:
         cmdline += ["--js-runtimes", f"node:{node}"]
     proc = await asyncio.create_subprocess_exec(
         *cmdline, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -2392,8 +2436,8 @@ async def download_music_file(query_or_url: str):
         "--extract-audio", "--audio-format", "mp3", "--audio-quality", "192K",
         "--no-warnings", "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    node = Path("/home/imyou/node22/bin/node")
-    if node.exists():
+    node = _find_node_binary()
+    if node:
         cmdline += ["--js-runtimes", f"node:{node}"]
     if query_or_url.startswith("http"):
         cmdline.append(query_or_url)
@@ -2438,8 +2482,8 @@ async def download_youtube_video(link: str):
         "--merge-output-format", "mp4", "--no-warnings",
         "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    node = Path("/home/imyou/node22/bin/node")
-    if node.exists():
+    node = _find_node_binary()
+    if node:
         cmdline += ["--js-runtimes", f"node:{node}"]
     cmdline.append(link)
     proc = await asyncio.create_subprocess_exec(
@@ -2637,8 +2681,8 @@ async def get_link_song_query(url: str):
         "--print", "%(track)s", "--print", "%(artist)s", "--print", "%(title)s",
         url,
     ]
-    node = Path("/home/imyou/node22/bin/node")
-    if node.exists():
+    node = _find_node_binary()
+    if node:
         cmdline += ["--js-runtimes", f"node:{node}"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -4234,7 +4278,7 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
     chat completions API; gemini uses generateContent. Returns plain text or
     None on failure, so the caller can fall back to the raw search results.
     """
-    provider = (LLM_PROVIDER or "openai").strip().lower()
+    provider = (LLM_PROVIDER or "gemini").strip().lower()
     model = (model_override or LLM_MODEL or "").strip()
     if provider == "gemini":
         model = model or "gemini-3.8-flash"
@@ -6655,12 +6699,46 @@ async def _supervise_client(client, name: str, sleep=asyncio.sleep, stable_after
             logger.warning("%s reconnect failed (%s)", name, type(e).__name__)
 
 
+def _validate_startup_config() -> List[str]:
+    """Verify required environment variables and session availability before connecting."""
+    errors: List[str] = []
+    if not _RAW_API_ID or not _RAW_API_ID.isdigit() or API_ID == 12345678:
+        errors.append("API_ID is missing or invalid (get it from https://my.telegram.org).")
+    if not API_HASH or API_HASH == "your_api_hash_here":
+        errors.append("API_HASH is missing or invalid (get it from https://my.telegram.org).")
+    if not BOT_TOKEN or BOT_TOKEN == "your_helper_bot_token_here" or ":" not in BOT_TOKEN:
+        errors.append("BOT_TOKEN is missing or invalid (get it from @BotFather).")
+    non_interactive = bool(os.getenv("RAILWAY_ENVIRONMENT") or not sys.stdin.isatty())
+    has_local_user_session = (_TG_SESSION_DIR / "zeroself_user.session").exists()
+    if non_interactive and not SESSION_STRING and not has_local_user_session:
+        errors.append(
+            "SESSION_STRING is required in non-interactive/Railway environments "
+            "(generate it locally with: python3 setup_session.py)."
+        )
+    return errors
+
+
 async def main():
     global OWNER_ID, BOT_USERNAME, ACCOUNT_PREMIUM
 
     print("====================================================")
     print("   🪐 Starting KetaSelf Ultra v4.2 (Telegram 2026)  ")
     print("====================================================")
+
+    config_errors = _validate_startup_config()
+    if config_errors:
+        for err in config_errors:
+            logger.error("Configuration error: %s", err)
+        raise SystemExit(1)
+
+    logger.info(
+        "Startup config: DATA_DIR=%s LLM_PROVIDER=%s gemini_keys=%d BOT_TZ=%s proxy=%s",
+        DATA_DIR,
+        LLM_PROVIDER,
+        len(GEMINI_KEYS),
+        BOT_TZ or "UTC",
+        "on" if _TG_PROXY else "off",
+    )
 
     await user_client.start()
     me = await user_client.get_me()
