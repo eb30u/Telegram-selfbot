@@ -3199,7 +3199,7 @@ async def send_answer_card(event, title, rich_html, fallback, *, direct=False, u
                     reply_to_msg_id=event.reply_to_msg_id,
                     top_msg_id=getattr(header, "reply_to_top_id", None),
                 )
-            request = functions.messages.SendMessageRequest(
+            first_request = functions.messages.SendMessageRequest(
                 peer=peer, message="", rich_message=input_rich_html(rich_html), reply_to=reply_to,
             )
         except (AttributeError, TypeError, RuntimeError):
@@ -3208,14 +3208,17 @@ async def send_answer_card(event, title, rich_html, fallback, *, direct=False, u
             rich_html = unicode_html or rich_html
         else:
             candidates = [rich_html] + ([unicode_html] if unicode_html and unicode_html != rich_html else [])
-            for variant in candidates:
-                request.rich_message = input_rich_html(variant)
+            for idx, variant in enumerate(candidates):
+                request = first_request if idx == 0 else functions.messages.SendMessageRequest(
+                    peer=peer, message="", rich_message=input_rich_html(variant), reply_to=reply_to,
+                )
                 try:
                     await user_client(request)
                 except RPCError as exc:
+                    code = getattr(exc, "code", None) or getattr(type(exc), "code", None)
                     explicit_emoji_rejection = (unicode_html and variant != unicode_html and
                                                 "PREMIUM" in (type(exc).__name__ + str(exc)).upper())
-                    if getattr(exc, "code", None) != 400 and not explicit_emoji_rejection:
+                    if code not in (400, 403) and not explicit_emoji_rejection:
                         raise
                     logger.info("Direct Rich answer rejected (%s)", type(exc).__name__)
                 else:
@@ -3572,6 +3575,14 @@ async def resolve_rich_emoji(text):
     return resolved
 
 
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _ascii_digits(text: str) -> str:
+    """Normalize Persian and Arabic-Indic digits to ASCII digits."""
+    return (text or "").translate(_DIGIT_TRANSLATION)
+
+
 async def show_rich_packs(event, arg):
     parts = arg.lower().split()
     if not parts:
@@ -3585,9 +3596,10 @@ async def show_rich_packs(event, arg):
         card, plain = answer_markup("\n".join(chunks))
         return await send_answer_card(event, "پک‌های ایموجی", card, plain, direct=True)
     alias = parts[0]
-    if alias not in PACKS or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,2}", parts[1])):
+    num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
+    if alias not in PACKS or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,2}", num)):
         return await event.edit("استفاده: .richpacks یا .richpacks iran 2")
-    page = int(parts[1]) if len(parts) == 2 else 1
+    page = int(num) if len(parts) == 2 else 1
     slug, label, _ = PACKS[alias]
     try:
         items = await load_rich_pack(alias)
@@ -4903,10 +4915,11 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
         return await handle_reply_rich(event, RICH_DEMO)
     if cmd in ("richemoji", "ایموجیریچ"):
         parts = arg.lower().split()
-        if len(parts) != 2 or parts[0] not in PACKS or not re.fullmatch(r"[1-9][0-9]{0,2}", parts[1]):
+        num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
+        if len(parts) != 2 or parts[0] not in PACKS or not re.fullmatch(r"[1-9][0-9]{0,2}", num):
             await event.edit("نمونه: .richemoji iran 1  |  فهرست: .richpacks")
             return True
-        token = f":{parts[0]}:{parts[1]}:"
+        token = f":{parts[0]}:{num}:"
         resolved = await resolve_rich_emoji(token)
         if token not in resolved:
             await event.edit("ایموجی پیدا نشد. شماره را با .richpacks دوباره بررسی کن.")

@@ -4,18 +4,22 @@ import html
 import importlib.util
 import logging
 import re
+import sys
 import time
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
-from rich_extras import PACKS, PackEmoji, emoji_slots, replace_rich_emoji
-
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from rich_extras import PACKS, PackEmoji, emoji_slots, replace_rich_emoji
 
 
 class RichFormattingTests(unittest.IsolatedAsyncioTestCase):
@@ -25,9 +29,13 @@ class RichFormattingTests(unittest.IsolatedAsyncioTestCase):
             "classify_reply_cmd", "text_to_rich", "handle_reply_rich",
             "zeroself_v3_commands", "_outgoing_commands_impl", "show_rich_packs",
             "resolve_rich_emoji", "load_rich_pack", "send_answer_card", "input_rich_html",
+            "_ascii_digits",
         }
         source = ast.parse((ROOT / "ketaself.py").read_text(encoding="utf-8"))
-        constants = {"SUMMARIZE_COMMANDS", "FACTCHECK_COMMANDS", "RICH_COMMANDS", "RICH_PACK_CACHE", "RICH_DEMO"}
+        constants = {
+            "SUMMARIZE_COMMANDS", "FACTCHECK_COMMANDS", "RICH_COMMANDS",
+            "RICH_PACK_CACHE", "RICH_DEMO", "_DIGIT_TRANSLATION",
+        }
         defs = [node for node in source.body if getattr(node, "name", None) in names or (
             isinstance(node, ast.Assign) and any(
                 isinstance(target, ast.Name) and target.id in constants for target in node.targets
@@ -126,6 +134,13 @@ class RichFormattingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('emoji-id="5368324170671202286"', markup)
         self.assertEqual(fallback, "👍")
 
+    async def test_persian_digits_in_richpacks_and_richemoji(self):
+        preview, _ = await self.run_command(".richpacks iran ۱")
+        self.assertIn("<code>:iran:1:</code>", preview)
+        markup, fallback = await self.run_command(".richemoji iran ۱")
+        self.assertIn('emoji-id="5368324170671202286"', markup)
+        self.assertEqual(fallback, "👍")
+
     @unittest.skipUnless(importlib.util.find_spec("telethon"), "requires the pinned Telethon client")
     async def test_pack_lookup_uses_telegram_attributes_and_caches(self):
         from telethon import functions, types
@@ -148,11 +163,13 @@ class RichFormattingTests(unittest.IsolatedAsyncioTestCase):
         from telethon.errors import BadRequestError, RPCError
 
         calls = []
+        random_ids = []
         async def rpc(request):
             bytes(request)  # check the pinned client's real TL serialization
             self.assertTrue(request.rich_message.rtl)
             self.assertEqual(request.reply_to.reply_to_msg_id, 42)
             calls.append(request.rich_message.html)
+            random_ids.append(request.random_id)
             if len(calls) == 1:
                 raise BadRequestError(request, "PREMIUM_ACCOUNT_REQUIRED")
 
@@ -164,7 +181,38 @@ class RichFormattingTests(unittest.IsolatedAsyncioTestCase):
         premium = '<p><tg-emoji emoji-id="5368324170671202286">👍</tg-emoji></p>'
         await self.send_answer_card(event, "ایموجی", premium, "👍", direct=True, unicode_html="<p>👍</p>")
         self.assertEqual(calls, [premium, "<p>👍</p>"])
+        self.assertEqual(len(set(random_ids)), 2)
         event.delete.assert_awaited_once()
+
+    @unittest.skipUnless(importlib.util.find_spec("telethon"), "requires the pinned Telethon client")
+    async def test_direct_forbidden_falls_back_to_inline_or_plain(self):
+        from telethon import functions, types
+        from telethon.errors import ForbiddenError, RPCError
+
+        class FakeClient:
+            def __init__(self):
+                self.direct_calls = 0
+                self.inline_query = AsyncMock(return_value=[])
+
+            async def __call__(self, request):
+                self.direct_calls += 1
+                raise ForbiddenError(request, "USER_BOT_REQUIRED")
+
+        client = FakeClient()
+        event = SimpleNamespace(
+            chat_id=123,
+            get_input_chat=AsyncMock(return_value=types.InputPeerSelf()),
+            reply_to_msg_id=None, delete=AsyncMock(), edit=AsyncMock(),
+        )
+        self.scope.update(
+            user_client=client, functions=functions, types=types, RPCError=RPCError,
+            uuid=uuid, INLINE_RICH_CACHE={}, BOT_USERNAME="helper_bot",
+        )
+        await self.send_answer_card(event, "عنوان", "<p>متن</p>", "fallback text", direct=True)
+        self.assertEqual(client.direct_calls, 1)
+        client.inline_query.assert_awaited_once()
+        event.edit.assert_awaited_once_with("fallback text", parse_mode=None, link_preview=False)
+        event.delete.assert_not_awaited()
 
     @unittest.skipUnless(importlib.util.find_spec("telethon"), "requires the pinned Telethon client")
     async def test_unknown_transport_outcome_is_not_retried(self):
