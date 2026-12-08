@@ -64,6 +64,7 @@ from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.functions.channels import GetParticipantRequest
 
 from telethon.extensions import html as _tl_html
+from rich_extras import PACKS, PackEmoji, emoji_slots, replace_rich_emoji
 
 
 class ZeroHTML:
@@ -3120,7 +3121,8 @@ def answer_markup(text):
     if fence:
         value = fence.group(1)
     allowed = {"h1", "h2", "h3", "p", "b", "i", "u", "code", "pre", "ul", "ol",
-               "li", "blockquote", "a", "table", "tr", "th", "td", "br", "tg-emoji"}
+               "li", "blockquote", "a", "table", "tr", "th", "td", "br", "tg-emoji",
+               "details", "summary", "hr", "input"}
 
     def literal():
         return "<p>" + esc(value).replace("\n", "<br>") + "</p>", value
@@ -3128,7 +3130,10 @@ def answer_markup(text):
     if not re.search(r"<[a-zA-Z]", value) or "<!" in value or "<?" in value:
         return literal()
     try:
-        root = ElementTree.fromstring("<root>" + re.sub(r"<br\s*/?>", "<br/>", value) + "</root>")
+        xml = re.sub(r"<(br|hr)\s*/?>", r"<\1/>", value)
+        xml = re.sub(r'<input type="checkbox"( checked)?\s*/?>',
+                     lambda m: '<input type="checkbox"' + (' checked="checked"' if m[1] else "") + '/>', xml)
+        root = ElementTree.fromstring("<root>" + xml + "</root>")
     except ElementTree.ParseError:
         return literal()
     for element in root.iter():
@@ -3143,6 +3148,9 @@ def answer_markup(text):
         elif tag == "tg-emoji":
             if set(attrs) != {"emoji-id"} or not re.fullmatch(r"[0-9]{1,20}", attrs["emoji-id"]):
                 return literal()
+        elif tag == "input":
+            if attrs not in ({"type": "checkbox"}, {"type": "checkbox", "checked": "checked"}):
+                return literal()
         elif attrs:
             return literal()
 
@@ -3155,13 +3163,16 @@ def answer_markup(text):
             if child.tag == "li":
                 prefix = f"{index}. " if node.tag == "ol" else "• "
                 segment = prefix + segment.strip() + "\n"
-            elif child.tag == "br":
+            elif child.tag in ("br", "hr"):
                 segment = "\n"
+            elif child.tag == "input":
+                segment = "[x] " if child.get("checked") else "[ ] "
             elif child.tag in ("th", "td"):
                 segment += " | " if index < len(node) else ""
             elif child.tag == "a" and child.attrib["href"] != segment:
                 segment += " (" + child.attrib["href"] + ")"
-            elif child.tag in ("h1", "h2", "h3", "p", "pre", "blockquote", "tr", "ul", "ol", "table"):
+            elif child.tag in ("h1", "h2", "h3", "p", "pre", "blockquote", "tr",
+                              "ul", "ol", "table", "details", "summary"):
                 segment = "\n" + segment.strip("\n") + "\n"
             parts.extend((segment, child.tail or ""))
         return "".join(parts)
@@ -3173,9 +3184,50 @@ def answer_markup(text):
     return (value, readable) if readable else literal()
 
 
-async def send_answer_card(event, title, rich_html, fallback):
-    """Keep the original reply in place until the inline card has been sent."""
+async def send_answer_card(event, title, rich_html, fallback, *, direct=False, unicode_html=None):
+    """Try native delivery; keep the command message until delivery succeeds."""
     from telethon import utils
+    if direct:
+        try:
+            peer = await event.get_input_chat()
+            if peer is None:
+                raise RuntimeError("Missing Rich destination")
+            reply_to = None
+            if event.reply_to_msg_id is not None:
+                header = getattr(getattr(event, "message", None), "reply_to", None)
+                reply_to = types.InputReplyToMessage(
+                    reply_to_msg_id=event.reply_to_msg_id,
+                    top_msg_id=getattr(header, "reply_to_top_id", None),
+                )
+            first_request = functions.messages.SendMessageRequest(
+                peer=peer, message="", rich_message=input_rich_html(rich_html), reply_to=reply_to,
+            )
+        except (AttributeError, TypeError, RuntimeError):
+            # Older client layers can still use the helper, without reattempting
+            # a Premium send through a different identity.
+            rich_html = unicode_html or rich_html
+        else:
+            candidates = [rich_html] + ([unicode_html] if unicode_html and unicode_html != rich_html else [])
+            for idx, variant in enumerate(candidates):
+                request = first_request if idx == 0 else functions.messages.SendMessageRequest(
+                    peer=peer, message="", rich_message=input_rich_html(variant), reply_to=reply_to,
+                )
+                try:
+                    await user_client(request)
+                except RPCError as exc:
+                    code = getattr(exc, "code", None) or getattr(type(exc), "code", None)
+                    explicit_emoji_rejection = (unicode_html and variant != unicode_html and
+                                                "PREMIUM" in (type(exc).__name__ + str(exc)).upper())
+                    if code not in (400, 403) and not explicit_emoji_rejection:
+                        raise
+                    logger.info("Direct Rich answer rejected (%s)", type(exc).__name__)
+                else:
+                    try:
+                        await event.delete()
+                    except Exception as exc:
+                        logger.info("Could not remove status message (%s)", type(exc).__name__)
+                    return
+            rich_html = unicode_html or rich_html
     key = "card" + uuid.uuid4().hex
     INLINE_RICH_CACHE[key] = {"html": rich_html, "title": title}
     try:
@@ -3308,65 +3360,141 @@ def text_to_rich(text):
         return out
 
     def _cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
+        line = line.removeprefix("|").removesuffix("|")
+        return [c.strip() for c in line.split("|")]
 
-    def _is_sep(cells):
-        cells = [c for c in cells if c]
-        return bool(cells) and all(set(c) <= set("-: ") and "-" in c for c in cells)
+    def _is_sep(cells, width):
+        return len(cells) == width and all(_re.fullmatch(r":?-{3,}:?", c) for c in cells)
 
-    raw_lines = (text or "").splitlines()
+    def _framed(line):
+        return line.startswith("|") and line.endswith("|")
+
+    def _table_at(index):
+        header = lines[index]
+        if "|" not in header or index + 1 >= len(lines):
+            return None
+        first = _cells(header)
+        width = len(first)
+        if width < 2 or not any(first):
+            return None
+        next_line = lines[index + 1]
+        has_separator = _is_sep(_cells(next_line), width)
+        if not has_separator and not (_framed(header) and _framed(next_line)):
+            return None
+        start = index + (2 if has_separator else 1)
+        if start >= len(lines) or "|" not in lines[start]:
+            return None
+        row = _cells(lines[start])
+        if len(row) != width or _is_sep(row, width) or not any(row):
+            return None
+        return first, start, width, not has_separator
+
+    def _heading(line):
+        md = _re.fullmatch(r"#{1,6}\s+(.+)", line)
+        if md:
+            return md.group(1)
+        if len(line) >= 5 and line[:2] in ("**", "__") and line.endswith(line[:2]):
+            return line[2:-2].strip()
+        if line.endswith(":") and 1 < len(line) <= 80 and "|" not in line:
+            return line[:-1].strip()
+        return None
+
+    list_item = _re.compile(r"^([\-\u2022\*\u2013]|\d+[.)])\s+(.+)$")
+    task_item = _re.compile(r"^\[([ xX])\]\s+(.+)$")
+    details_open = _re.compile(r"^:::details\s+(.+)$")
+    fence_open = _re.compile(r"^```(?:[a-zA-Z0-9_+-]+)?$")
+    divider = _re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
+
+    def _special(line):
+        return (line.startswith("> ") or bool(divider.fullmatch(line))
+                or bool(details_open.fullmatch(line)) or bool(fence_open.fullmatch(line)))
+
+    original_lines = (text or "").splitlines()
+    lines = [line.strip() for line in original_lines]
     out = []
     i = 0
-    while i < len(raw_lines):
-        line = raw_lines[i].strip()
+    while i < len(lines):
+        line = lines[i]
         if not line:
             i += 1
             continue
-        if "|" in line:
-            rows = []
-            while i < len(raw_lines) and "|" in raw_lines[i]:
-                cells = _cells(raw_lines[i])
-                if _is_sep(cells):
-                    i += 1
-                    continue
+        if fence_open.fullmatch(line):
+            end = next((j for j in range(i + 1, len(lines)) if lines[j] == "```"), None)
+            if end is not None:
+                out.append("<pre><code>" + esc("\n".join(original_lines[i + 1:end])) + "</code></pre>")
+                i = end + 1
+                continue
+        details = details_open.fullmatch(line)
+        if details:
+            # One level of folding. The body is literal text rather than a
+            # recursive parser, so editing an unfinished block is harmless.
+            end = next((j for j in range(i + 1, len(lines)) if lines[j] == ":::"), None)
+            if end is not None and any(lines[i + 1:end]):
+                title = _rich_inline(details.group(1))
+                content = "<br>".join(_rich_inline(part) for part in lines[i + 1:end])
+                out.append(f"<details><summary>{title}</summary><p>{content}</p></details>")
+                i = end + 1
+                continue
+        if divider.fullmatch(line):
+            out.append("<hr>")
+            i += 1
+            continue
+        if line.startswith("> "):
+            quoted = []
+            while i < len(lines) and lines[i].startswith("> "):
+                quoted.append(_rich_inline(lines[i][2:]))
+                i += 1
+            out.append("<blockquote>" + "<br>".join(quoted) + "</blockquote>")
+            continue
+        table = _table_at(i)
+        if table:
+            header, i, width, require_frame = table
+            rows = [header]
+            while i < len(lines) and "|" in lines[i]:
+                if require_frame and not _framed(lines[i]):
+                    break
+                cells = _cells(lines[i])
+                if len(cells) != width or _is_sep(cells, width) or not any(cells):
+                    break
                 rows.append(cells)
                 i += 1
-            if rows:
-                out.append("<table>")
-                for ri, row in enumerate(rows):
-                    tag = "th" if ri == 0 else "td"
-                    out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
-                out.append("</table>")
+            out.append("<table>")
+            for ri, row in enumerate(rows):
+                tag = "th" if ri == 0 else "td"
+                out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
+            out.append("</table>")
             continue
-        lm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", line)
+        lm = list_item.match(line)
         if lm:
-            ordered = bool(_re.match(r"^\d+[.)]\s+", line))
+            ordered = lm.group(1)[0].isdigit()
             items = []
-            while i < len(raw_lines):
-                ilm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", raw_lines[i].strip())
-                if not ilm:
-                    break
-                is_num = bool(_re.match(r"^\d+[.)]\s+", raw_lines[i].strip()))
-                if is_num != ordered:
+            while i < len(lines):
+                ilm = list_item.match(lines[i])
+                if not ilm or ilm.group(1)[0].isdigit() != ordered:
                     break
                 items.append(ilm.group(2).strip())
                 i += 1
             tag = "ol" if ordered else "ul"
-            out.append(f"<{tag}>" + "".join(f"<li>{_rich_inline(it)}</li>" for it in items) + f"</{tag}>")
+            rendered = []
+            for item in items:
+                task = task_item.fullmatch(item) if not ordered else None
+                if task:
+                    checked = " checked" if task[1].lower() == "x" else ""
+                    rendered.append(f'<li><input type="checkbox"{checked}>{_rich_inline(task[2])}</li>')
+                else:
+                    rendered.append(f"<li>{_rich_inline(item)}</li>")
+            out.append(f"<{tag}>" + "".join(rendered) + f"</{tag}>")
             continue
-        if len(line) >= 4 and ((line.startswith("**") and line.endswith("**")) or (line.startswith("__") and line.endswith("__"))):
-            out.append("<h3>" + _rich_inline(line.strip("*_")) + "</h3>")
-            i += 1
-            continue
-        if line.endswith(":") and len(line) <= 80:
-            out.append("<h3>" + _rich_inline(line[:-1].strip()) + "</h3>")
+        heading = _heading(line)
+        if heading:
+            out.append("<h3>" + _rich_inline(heading) + "</h3>")
             i += 1
             continue
         para = [line]
         i += 1
-        while i < len(raw_lines):
-            nxt = raw_lines[i].strip()
-            if not nxt or "|" in nxt or _re.match(r"^[\-•\*–]\s+|\d+[.)]\s+", nxt) or (nxt.endswith(":") and len(nxt) <= 80):
+        while i < len(lines):
+            nxt = lines[i]
+            if not nxt or list_item.match(nxt) or _heading(nxt) or _table_at(i) or _special(nxt):
                 break
             para.append(nxt)
             i += 1
@@ -3402,9 +3530,135 @@ def replace_plain_emojis_with_premium(html_text):
                    for i, part in enumerate(fragments))
 
 
-async def handle_reply_rich(event, reply_text):
-    """AI Rich conversion for a message, shared by .ai rich and .rich. Returns True when handled."""
+RICH_PACK_CACHE = {}
+
+
+async def load_rich_pack(alias):
+    """Look up authoritative Telegram document IDs and their original emoji."""
+    if alias not in PACKS:
+        return ()
+    slug = PACKS[alias][0]
+    cached = RICH_PACK_CACHE.get(alias)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+    result = await user_client(functions.messages.GetStickerSetRequest(
+        stickerset=types.InputStickerSetShortName(short_name=slug), hash=0,
+    ))
+    if not getattr(getattr(result, "set", None), "emojis", False):
+        return ()
+    items = []
+    for document in result.documents:
+        for attr in getattr(document, "attributes", ()):
+            if isinstance(attr, types.DocumentAttributeCustomEmoji) and attr.alt and document.id:
+                items.append(PackEmoji(document.id, attr.alt, bool(attr.free)))
+                break
+    items = tuple(items)
+    if items:
+        RICH_PACK_CACHE[alias] = (time.monotonic() + 900, items)
+    return items
+
+
+async def resolve_rich_emoji(text):
+    slots = emoji_slots(text)
+    packs = {}
+    resolved = {}
+    for token, (alias, index) in slots.items():
+        if alias not in packs:
+            try:
+                packs[alias] = await load_rich_pack(alias)
+            except (RPCError, OSError) as exc:
+                logger.info("Rich emoji pack unavailable: %s (%s)", alias, type(exc).__name__)
+                packs[alias] = ()
+        items = packs[alias]
+        if index <= len(items):
+            resolved[token] = items[index - 1]
+    return resolved
+
+
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _ascii_digits(text: str) -> str:
+    """Normalize Persian and Arabic-Indic digits to ASCII digits."""
+    return (text or "").translate(_DIGIT_TRANSLATION)
+
+
+async def show_rich_packs(event, arg):
+    parts = arg.lower().split()
+    if not parts:
+        chunks = ["<h3>پک‌های ایموجی کتاسلف</h3>", "<p>برای دیدن نمونه و کد هر ایموجی: <code>.richpacks iran</code></p>"]
+        for group, label in (("fa", "ایرانی و فارسی"), ("world", "بین‌المللی")):
+            chunks.extend((f"<h3>{label}</h3>", "<ul>"))
+            for alias, (slug, name, region) in PACKS.items():
+                if region == group:
+                    chunks.append(f'<li><a href="https://t.me/addemoji/{slug}">{esc(name)}</a> · <code>{alias}</code></li>')
+            chunks.append("</ul>")
+        card, plain = answer_markup("\n".join(chunks))
+        return await send_answer_card(event, "پک‌های ایموجی", card, plain, direct=True)
+    alias = parts[0]
+    num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
+    if alias not in PACKS or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,2}", num)):
+        return await event.edit("استفاده: .richpacks یا .richpacks iran 2")
+    page = int(num) if len(parts) == 2 else 1
+    slug, label, _ = PACKS[alias]
+    try:
+        items = await load_rich_pack(alias)
+    except (RPCError, OSError) as exc:
+        logger.info("Rich emoji preview unavailable: %s (%s)", alias, type(exc).__name__)
+        items = ()
+    if not items:
+        return await event.edit(f"پیش‌نمایش پک فعلاً در دسترس نیست: https://t.me/addemoji/{slug}", link_preview=False)
+    size = 12
+    pages = (len(items) + size - 1) // size
+    if page > pages:
+        return await event.edit(f"این پک {pages} صفحه دارد.")
+    rows, unicode_rows = [], []
+    start = (page - 1) * size
+    for index, item in enumerate(items[start:start + size], start + 1):
+        token = f":{alias}:{index}:"
+        suffix = f" <code>{token}</code>" + (" · آزاد" if item.free else "")
+        rows.append(f"<li>{item.rich_html()}{suffix}</li>")
+        unicode_rows.append(f"<li>{esc(item.alt)}{suffix}</li>")
+    header = f'<h3>{esc(label)} · {page}/{pages}</h3><p><a href="https://t.me/addemoji/{slug}">باز کردن پک در تلگرام</a></p>'
+    premium = header + "<ul>" + "".join(rows) + "</ul>"
+    unicode_html = header + "<ul>" + "".join(unicode_rows) + "</ul>"
+    _, plain = answer_markup(unicode_html)
+    return await send_answer_card(event, label, premium, plain, direct=True, unicode_html=unicode_html)
+
+
+RICH_DEMO = """## نمونهٔ Rich Message
+وضعیت گزارش :outline:1:
+> این یک نقل‌قول درون کارت است.
+---
+| بخش | وضعیت |
+| --- | --- |
+| متن فارسی | آماده |
+| ایموجی | :iran:1: |
+- [x] ساخت کارت
+- [ ] بررسی روی گوشی
+:::details جزئیات بیشتر
+این بخش با لمس عنوان باز می‌شود.
+:::
+```
+ketaself --help
+```"""
+
+
+async def handle_reply_rich(event, reply_text, *, use_ai=False):
+    """Format locally by default; only .ai rich opts in to model processing."""
     await event.edit("در حال آماده‌سازی قالب پیام…", parse_mode=ZHTML)
+    if not use_ai or not _llm_configured() or len(reply_text) > 8000:
+        markup, _ = answer_markup(text_to_rich(reply_text))
+        title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
+        resolved = await resolve_rich_emoji(reply_text)
+        premium = replace_rich_emoji(markup, resolved)
+        if premium != markup:
+            unicode_html = replace_rich_emoji(markup, resolved, premium=False)
+            _, plain = answer_markup(unicode_html)
+            await send_answer_card(event, title, premium, plain, direct=True, unicode_html=unicode_html)
+        else:
+            await send_answer_card(event, title, markup, reply_text, direct=True)
+        return True
     rich_prompt = """You are a Persian Rich formatter. Reformat the given message as Rich HTML ONLY, no markdown, no code fences, no text outside HTML.
 Preserve the original message exactly: same wording, same facts, numbers, names, and codes, in the same order. Do NOT summarize, do NOT omit anything, do NOT invent facts, do NOT add new headings, titles, introductions, or conclusions that are not in the original message. Use headings only for section titles already present in the message.
 Turn tabular data into a real table, bullet lines into a list, numbered lines into a numbered list, and section titles into headings, so the message reads well on mobile.
@@ -3418,9 +3672,7 @@ Keep the author's emojis. Do not add decorative emojis to headings or list items
         f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
         for name, (ch, did) in AI_EMOJI_MAP.items()
     )
-    formatted = None
-    if _llm_configured() and len(reply_text) <= 8000:
-        formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
+    formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
     markup, _ = answer_markup(formatted or text_to_rich(reply_text))
     title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
     await send_answer_card(event, title, replace_plain_emojis_with_premium(markup), reply_text)
@@ -4302,7 +4554,9 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 ("🧠", f"{p}خلاصه", "ریپلای روی پیام: خلاصه همان پیام"),
                 ("🧠", f"{p}واقعی؟", "ریپلای روی پیام: بررسی واقعی بودن با حکم و دلیل"),
                 ("🧠", f"{p}ai ریچ کن", "ریپلای روی پیام: تبدیل همان پیام به ریچ"),
-                ("✨", f"{p}rich", "ریپلای روی پیام یا متن مستقیم: تبدیل به ریچ با هوش مصنوعی و ایموجی پریمیوم"),
+                ("✨", f"{p}rich", "ریپلای یا متن مستقیم: قالب Rich HTML بدون هوش مصنوعی"),
+                ("💎", f"{p}richpacks", "پک‌های ایموجی فارسی و بین‌المللی؛ نمونه: .richpacks iran"),
+                ("🎨", f"{p}richdemo", "نمایش یک نمونهٔ کامل Rich Message"),
                 ("🎙", f"{p}tts زن شاد متن", "متن مستقیم: ویس با صدای زن و احساس شاد"),
                 ("🎙", f"{p}tts زن شاد متن + ریپلای", "ریپلای روی پیام + متن خودت: متن خودت خوانده می‌شود، ویس روی همان پیام می‌رود"),
                 ("🎙", f"{p}tts زن شاد + ریپلای", "ریپلای بدون متن: پیام ریپلای‌شده خوانده می‌شود"),
@@ -4569,7 +4823,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 await deliver_ai_answer(event, sum_answer, "خلاصهٔ پیام")
                 return True
             if reply_kind == "rich":
-                return await handle_reply_rich(event, reply_text)
+                return await handle_reply_rich(event, reply_text, use_ai=True)
             if not APIFY_TOKEN:
                 await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
                 return True
@@ -4654,6 +4908,26 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
             return True
         return await deliver_ai_answer(event, answer, q_ai, results)
 
+    if cmd in ("richpacks", "پکریچ"):
+        await show_rich_packs(event, arg)
+        return True
+    if cmd in ("richdemo", "نمونهریچ"):
+        return await handle_reply_rich(event, RICH_DEMO)
+    if cmd in ("richemoji", "ایموجیریچ"):
+        parts = arg.lower().split()
+        num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
+        if len(parts) != 2 or parts[0] not in PACKS or not re.fullmatch(r"[1-9][0-9]{0,2}", num):
+            await event.edit("نمونه: .richemoji iran 1  |  فهرست: .richpacks")
+            return True
+        token = f":{parts[0]}:{num}:"
+        resolved = await resolve_rich_emoji(token)
+        if token not in resolved:
+            await event.edit("ایموجی پیدا نشد. شماره را با .richpacks دوباره بررسی کن.")
+            return True
+        item = resolved[token]
+        await send_answer_card(event, "ایموجی", f"<p>{item.rich_html()}</p>", item.alt,
+                               direct=True, unicode_html=f"<p>{esc(item.alt)}</p>")
+        return True
     if cmd in ("rich", "ریچ"):
         if event.is_reply:
             reply_msg = await event.get_reply_message()
