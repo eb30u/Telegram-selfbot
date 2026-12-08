@@ -3308,65 +3308,95 @@ def text_to_rich(text):
         return out
 
     def _cells(line):
-        return [c.strip() for c in line.strip().strip("|").split("|")]
+        line = line.removeprefix("|").removesuffix("|")
+        return [c.strip() for c in line.split("|")]
 
-    def _is_sep(cells):
-        cells = [c for c in cells if c]
-        return bool(cells) and all(set(c) <= set("-: ") and "-" in c for c in cells)
+    def _is_sep(cells, width):
+        return len(cells) == width and all(_re.fullmatch(r":?-{3,}:?", c) for c in cells)
 
-    raw_lines = (text or "").splitlines()
+    def _framed(line):
+        return line.startswith("|") and line.endswith("|")
+
+    def _table_at(index):
+        header = lines[index]
+        if "|" not in header or index + 1 >= len(lines):
+            return None
+        first = _cells(header)
+        width = len(first)
+        if width < 2 or not any(first):
+            return None
+        next_line = lines[index + 1]
+        has_separator = _is_sep(_cells(next_line), width)
+        if not has_separator and not (_framed(header) and _framed(next_line)):
+            return None
+        start = index + (2 if has_separator else 1)
+        if start >= len(lines) or "|" not in lines[start]:
+            return None
+        row = _cells(lines[start])
+        if len(row) != width or _is_sep(row, width) or not any(row):
+            return None
+        return first, start, width, not has_separator
+
+    def _heading(line):
+        md = _re.fullmatch(r"#{1,6}\s+(.+)", line)
+        if md:
+            return md.group(1)
+        if len(line) >= 5 and line[:2] in ("**", "__") and line.endswith(line[:2]):
+            return line[2:-2].strip()
+        if line.endswith(":") and 1 < len(line) <= 80 and "|" not in line:
+            return line[:-1].strip()
+        return None
+
+    list_item = _re.compile(r"^([\-\u2022\*\u2013]|\d+[.)])\s+(.+)$")
+    lines = [line.strip() for line in (text or "").splitlines()]
     out = []
     i = 0
-    while i < len(raw_lines):
-        line = raw_lines[i].strip()
+    while i < len(lines):
+        line = lines[i]
         if not line:
             i += 1
             continue
-        if "|" in line:
-            rows = []
-            while i < len(raw_lines) and "|" in raw_lines[i]:
-                cells = _cells(raw_lines[i])
-                if _is_sep(cells):
-                    i += 1
-                    continue
+        table = _table_at(i)
+        if table:
+            header, i, width, require_frame = table
+            rows = [header]
+            while i < len(lines) and "|" in lines[i]:
+                if require_frame and not _framed(lines[i]):
+                    break
+                cells = _cells(lines[i])
+                if len(cells) != width or _is_sep(cells, width) or not any(cells):
+                    break
                 rows.append(cells)
                 i += 1
-            if rows:
-                out.append("<table>")
-                for ri, row in enumerate(rows):
-                    tag = "th" if ri == 0 else "td"
-                    out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
-                out.append("</table>")
+            out.append("<table>")
+            for ri, row in enumerate(rows):
+                tag = "th" if ri == 0 else "td"
+                out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
+            out.append("</table>")
             continue
-        lm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", line)
+        lm = list_item.match(line)
         if lm:
-            ordered = bool(_re.match(r"^\d+[.)]\s+", line))
+            ordered = lm.group(1)[0].isdigit()
             items = []
-            while i < len(raw_lines):
-                ilm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", raw_lines[i].strip())
-                if not ilm:
-                    break
-                is_num = bool(_re.match(r"^\d+[.)]\s+", raw_lines[i].strip()))
-                if is_num != ordered:
+            while i < len(lines):
+                ilm = list_item.match(lines[i])
+                if not ilm or ilm.group(1)[0].isdigit() != ordered:
                     break
                 items.append(ilm.group(2).strip())
                 i += 1
             tag = "ol" if ordered else "ul"
             out.append(f"<{tag}>" + "".join(f"<li>{_rich_inline(it)}</li>" for it in items) + f"</{tag}>")
             continue
-        if len(line) >= 4 and ((line.startswith("**") and line.endswith("**")) or (line.startswith("__") and line.endswith("__"))):
-            out.append("<h3>" + _rich_inline(line.strip("*_")) + "</h3>")
-            i += 1
-            continue
-        if line.endswith(":") and len(line) <= 80:
-            out.append("<h3>" + _rich_inline(line[:-1].strip()) + "</h3>")
+        heading = _heading(line)
+        if heading:
+            out.append("<h3>" + _rich_inline(heading) + "</h3>")
             i += 1
             continue
         para = [line]
         i += 1
-        while i < len(raw_lines):
-            nxt = raw_lines[i].strip()
-            if not nxt or "|" in nxt or _re.match(r"^[\-•\*–]\s+|\d+[.)]\s+", nxt) or (nxt.endswith(":") and len(nxt) <= 80):
+        while i < len(lines):
+            nxt = lines[i]
+            if not nxt or list_item.match(nxt) or _heading(nxt) or _table_at(i):
                 break
             para.append(nxt)
             i += 1
@@ -3402,9 +3432,14 @@ def replace_plain_emojis_with_premium(html_text):
                    for i, part in enumerate(fragments))
 
 
-async def handle_reply_rich(event, reply_text):
-    """AI Rich conversion for a message, shared by .ai rich and .rich. Returns True when handled."""
+async def handle_reply_rich(event, reply_text, *, use_ai=False):
+    """Format locally by default; only .ai rich opts in to model processing."""
     await event.edit("در حال آماده‌سازی قالب پیام…", parse_mode=ZHTML)
+    if not use_ai or not _llm_configured() or len(reply_text) > 8000:
+        markup, _ = answer_markup(text_to_rich(reply_text))
+        title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
+        await send_answer_card(event, title, markup, reply_text)
+        return True
     rich_prompt = """You are a Persian Rich formatter. Reformat the given message as Rich HTML ONLY, no markdown, no code fences, no text outside HTML.
 Preserve the original message exactly: same wording, same facts, numbers, names, and codes, in the same order. Do NOT summarize, do NOT omit anything, do NOT invent facts, do NOT add new headings, titles, introductions, or conclusions that are not in the original message. Use headings only for section titles already present in the message.
 Turn tabular data into a real table, bullet lines into a list, numbered lines into a numbered list, and section titles into headings, so the message reads well on mobile.
@@ -3418,9 +3453,7 @@ Keep the author's emojis. Do not add decorative emojis to headings or list items
         f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
         for name, (ch, did) in AI_EMOJI_MAP.items()
     )
-    formatted = None
-    if _llm_configured() and len(reply_text) <= 8000:
-        formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
+    formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
     markup, _ = answer_markup(formatted or text_to_rich(reply_text))
     title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
     await send_answer_card(event, title, replace_plain_emojis_with_premium(markup), reply_text)
@@ -4302,7 +4335,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 ("🧠", f"{p}خلاصه", "ریپلای روی پیام: خلاصه همان پیام"),
                 ("🧠", f"{p}واقعی؟", "ریپلای روی پیام: بررسی واقعی بودن با حکم و دلیل"),
                 ("🧠", f"{p}ai ریچ کن", "ریپلای روی پیام: تبدیل همان پیام به ریچ"),
-                ("✨", f"{p}rich", "ریپلای روی پیام یا متن مستقیم: تبدیل به ریچ با هوش مصنوعی و ایموجی پریمیوم"),
+                ("✨", f"{p}rich", "ریپلای روی پیام یا متن مستقیم: قالب‌بندی Rich HTML بدون هوش مصنوعی"),
                 ("🎙", f"{p}tts زن شاد متن", "متن مستقیم: ویس با صدای زن و احساس شاد"),
                 ("🎙", f"{p}tts زن شاد متن + ریپلای", "ریپلای روی پیام + متن خودت: متن خودت خوانده می‌شود، ویس روی همان پیام می‌رود"),
                 ("🎙", f"{p}tts زن شاد + ریپلای", "ریپلای بدون متن: پیام ریپلای‌شده خوانده می‌شود"),
@@ -4569,7 +4602,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 await deliver_ai_answer(event, sum_answer, "خلاصهٔ پیام")
                 return True
             if reply_kind == "rich":
-                return await handle_reply_rich(event, reply_text)
+                return await handle_reply_rich(event, reply_text, use_ai=True)
             if not APIFY_TOKEN:
                 await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
                 return True
