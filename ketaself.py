@@ -48,6 +48,9 @@ import ast
 import operator
 import asyncio
 import logging
+import uuid
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
@@ -1468,6 +1471,9 @@ async def inline_query_handler(event: events.InlineQuery.Event):
             await event.answer([rich_result], cache_time=0)
         except Exception as e:
             logger.error(f"Generic rich inline failed ({q_inline}): {e}")
+            if q_inline.startswith("card"):
+                await event.answer([], cache_time=0)
+                return
             await event.answer([event.builder.article(
                 title=cached.get("title", q_inline), text=cached.get("plain") or "", parse_mode=ZHTML
             )], cache_time=0)
@@ -3099,26 +3105,103 @@ AI_EMOJI_MAP = {
 }
 
 
-def rich_to_plain(html_text):
-    """Convert AI Rich HTML to escaped plain-text lines for fallback delivery.
-    Table rows become pipe rows, tg-emoji becomes its fallback emoji, links
-    become their text. Output has no HTML tags and is HTML-escaped, so it is
-    safe to send with parse_mode HTML."""
-    import re as _re
-    x = html_text
-    x = _re.sub(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", r"\1", x, flags=_re.S)
-    x = _re.sub(r"<a[^>]*>(.*?)</a>", r"\1", x, flags=_re.S)
-    x = _re.sub(r"</(tr|li|h2|h3|p)>", "\n", x)
-    x = _re.sub(r"<li>", "• ", x)
-    x = _re.sub(r"</(td|th)>", " | ", x)
-    x = _re.sub(r"<[^>]+>", "", x)
-    x = html.unescape(x)
-    lines = []
-    for ln in x.split("\n"):
-        ln = " ".join(ln.split()).rstrip(" |").strip()
-        if ln:
-            lines.append(html.escape(ln))
-    return "\n".join(lines)
+def web_link(url):
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in ("https", "http") and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
+def answer_markup(text):
+    """Accept presentation markup only. Return native HTML and its readable text."""
+    value = text.strip()
+    fence = re.fullmatch(r"```(?:html)?[ \t]*\n(.*)\n```", value, re.S | re.I)
+    if fence:
+        value = fence.group(1)
+    allowed = {"h1", "h2", "h3", "p", "b", "i", "u", "code", "pre", "ul", "ol",
+               "li", "blockquote", "a", "table", "tr", "th", "td", "br", "tg-emoji"}
+
+    def literal():
+        return "<p>" + esc(value).replace("\n", "<br>") + "</p>", value
+
+    if not re.search(r"<[a-zA-Z]", value) or "<!" in value or "<?" in value:
+        return literal()
+    try:
+        root = ElementTree.fromstring("<root>" + re.sub(r"<br\s*/?>", "<br/>", value) + "</root>")
+    except ElementTree.ParseError:
+        return literal()
+    for element in root.iter():
+        if element is root:
+            continue
+        tag, attrs = element.tag, element.attrib
+        if tag not in allowed:
+            return literal()
+        if tag == "a":
+            if set(attrs) != {"href"} or not web_link(attrs["href"]):
+                return literal()
+        elif tag == "tg-emoji":
+            if set(attrs) != {"emoji-id"} or not re.fullmatch(r"[0-9]{1,20}", attrs["emoji-id"]):
+                return literal()
+        elif attrs:
+            return literal()
+
+    def plain(node, depth=0):
+        if depth > 16:
+            raise ValueError("Too many nested rich blocks")
+        parts = [node.text or ""]
+        for index, child in enumerate(node, 1):
+            segment = plain(child, depth + 1)
+            if child.tag == "li":
+                prefix = f"{index}. " if node.tag == "ol" else "• "
+                segment = prefix + segment.strip() + "\n"
+            elif child.tag == "br":
+                segment = "\n"
+            elif child.tag in ("th", "td"):
+                segment += " | " if index < len(node) else ""
+            elif child.tag == "a" and child.attrib["href"] != segment:
+                segment += " (" + child.attrib["href"] + ")"
+            elif child.tag in ("h1", "h2", "h3", "p", "pre", "blockquote", "tr", "ul", "ol", "table"):
+                segment = "\n" + segment.strip("\n") + "\n"
+            parts.extend((segment, child.tail or ""))
+        return "".join(parts)
+
+    try:
+        readable = plain(root).strip()
+    except ValueError:
+        return literal()
+    return (value, readable) if readable else literal()
+
+
+async def send_answer_card(event, title, rich_html, fallback):
+    """Keep the original reply in place until the inline card has been sent."""
+    from telethon import utils
+    key = "card" + uuid.uuid4().hex
+    INLINE_RICH_CACHE[key] = {"html": rich_html, "title": title}
+    try:
+        results = await user_client.inline_query(BOT_USERNAME, key)
+        if results and results[0].result.id == key:
+            await results[0].click(event.chat_id, reply_to=event.reply_to_msg_id)
+            try:
+                await event.delete()
+            except Exception as exc:
+                logger.info("Could not remove status message (%s)", type(exc).__name__)
+            return
+    except Exception as exc:
+        logger.info("Rich answer unavailable (%s)", type(exc).__name__)
+    finally:
+        INLINE_RICH_CACHE.pop(key, None)
+
+    # Split at word boundaries when possible and never between UTF-16 surrogate halves.
+    chunks = utils.split_text(fallback.strip(), [], split_at=(r"\n", r"\s", r".(?![\udc00-\udfff])"))
+    for index, (part, _) in enumerate(chunks):
+        if not part.strip():
+            continue
+        if index == 0:
+            await event.edit(part, parse_mode=None, link_preview=False)
+        else:
+            await user_client.send_message(event.chat_id, part, reply_to=event.reply_to_msg_id,
+                                           parse_mode=None, link_preview=False)
 
 
 def clean_search_url(url):
@@ -3306,31 +3389,22 @@ def replace_plain_emojis_with_premium(html_text):
                 variant_map[_v] = (_ch, _did)
     variants = sorted(variant_map.keys(), key=len, reverse=True)
     pattern = _re.compile("|".join(_re.escape(_v) for _v in variants))
-    protected = []
+    # Only decorate visible text. A URL, a code example, and existing custom
+    # emoji must survive exactly as written, even if they contain mapped emoji.
+    protected = r"(<tg-emoji\b[^>]*>.*?</tg-emoji>|<(?:code|pre)>.*?</(?:code|pre)>|<[^>]+>)"
+    fragments = _re.split(protected, html_text, flags=_re.S | _re.I)
 
-    def _protect(m):
-        protected.append(m.group(0))
-        return "@@PROT" + str(len(protected) - 1) + "@@"
+    def premium(match):
+        char, document_id = variant_map[match.group(0)]
+        return f'<tg-emoji emoji-id="{document_id}">{char}</tg-emoji>'
 
-    work = _re.sub(r"<tg-emoji[^<>]*>.*?</tg-emoji>|<code[^<>]*>.*?</code>", _protect, html_text, flags=_re.DOTALL)
-
-    def _rep(m):
-        _ch, _did = variant_map[m.group(0)]
-        return f'<tg-emoji emoji-id="{_did}">{_ch}</tg-emoji>'
-
-    work = pattern.sub(_rep, work)
-    for _idx, _orig in enumerate(protected):
-        work = work.replace("@@PROT" + str(_idx) + "@@", _orig)
-    return work
+    return "".join(part if i % 2 else pattern.sub(premium, part)
+                   for i, part in enumerate(fragments))
 
 
 async def handle_reply_rich(event, reply_text):
     """AI Rich conversion for a message, shared by .ai rich and .rich. Returns True when handled."""
-    import uuid
-    if not _llm_configured():
-        await event.edit("کلید مدل هوش مصنوعی تنظیم نشده است.", parse_mode=ZHTML)
-        return True
-    await event.edit("در حال ریچ کردن پیام...", parse_mode=ZHTML)
+    await event.edit("در حال آماده‌سازی قالب پیام…", parse_mode=ZHTML)
     rich_prompt = """You are a Persian Rich formatter. Reformat the given message as Rich HTML ONLY, no markdown, no code fences, no text outside HTML.
 Preserve the original message exactly: same wording, same facts, numbers, names, and codes, in the same order. Do NOT summarize, do NOT omit anything, do NOT invent facts, do NOT add new headings, titles, introductions, or conclusions that are not in the original message. Use headings only for section titles already present in the message.
 Turn tabular data into a real table, bullet lines into a list, numbered lines into a numbered list, and section titles into headings, so the message reads well on mobile.
@@ -3339,38 +3413,17 @@ No div, span, style, img, button, script, strong, or any other tag. No inline st
 Tables: first row th header cells, other rows td. Max 5 columns, max 30 rows, short cell text for mobile.
 Escape &, <, > in text as &amp; &lt; &gt;, except inside allowed tags.
 Do NOT include sources. Do NOT invent URLs. Do NOT add a disclaimer or a header about AI.
-Use premium emojis actively where they help: headings, key points, list items, at most 1 per heading/item, only from the mapping given below, copying the exact tg-emoji tag. Never invent an emoji-id. Do not use plain Unicode emojis in Rich output, use the premium tags instead."""
+Keep the author's emojis. Do not add decorative emojis to headings or list items. If an existing emoji matches the mapping below, you may use its exact tg-emoji tag."""
     rich_prompt = rich_prompt + chr(10) + "Premium emoji mapping (copy exactly):" + chr(10) + chr(10).join(
         f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
         for name, (ch, did) in AI_EMOJI_MAP.items()
     )
-    rich_answer = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text[:8000])
-    rich_title = " ".join(reply_text.split())[:50] or "پیام ریچ‌شده"
-    if not rich_answer:
-        rich_html = replace_plain_emojis_with_premium(text_to_rich(reply_text))
-        if len(rich_html) > 8000:
-            plain_fb = reply_text[:3500]
-            if len(reply_text) > 3500:
-                plain_fb = plain_fb + "..."
-            await event.edit(esc(plain_fb), parse_mode=ZHTML)
-            return True
-        await deliver_inline_rich(event, "rich" + uuid.uuid4().hex[:12], rich_title, rich_html, reply_text.splitlines())
-        return True
-    text = rich_answer.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-        text = text.strip()
-    text = replace_plain_emojis_with_premium(text)
-    bad = ("<script", "<img", "<button", "tg-button", "<div", "<span", "<strong", "style=", "onclick")
-    if len(text) > 8000 or any(b in text for b in bad):
-        plain_fb = rich_to_plain(text)
-        if len(plain_fb) > 3500:
-            plain_fb = plain_fb[:3500] + "..."
-        await event.edit(esc(plain_fb), parse_mode=ZHTML)
-        return True
-    plain_lines = rich_to_plain(text).splitlines() if "<" in text else reply_text.splitlines()
-    await deliver_inline_rich(event, "rich" + uuid.uuid4().hex[:12], rich_title, text, plain_lines)
+    formatted = None
+    if _llm_configured() and len(reply_text) <= 8000:
+        formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
+    markup, _ = answer_markup(formatted or text_to_rich(reply_text))
+    title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
+    await send_answer_card(event, title, replace_plain_emojis_with_premium(markup), reply_text)
     return True
 
 
@@ -3772,75 +3825,32 @@ def _stt_split_audio(src_path, out_dir):
     return chunks
 
 
-async def deliver_ai_answer(event, text, header_plain, header_rich, header_html, results):
-    """Deliver an .ai answer (summarize / fact-check) as Rich, HTML, or plain.
+async def deliver_ai_answer(event, text, title, results=None, context=""):
+    markup, readable = answer_markup(text)
+    blocks = ["<p><i>" + esc(AI_DISCLAIMER) + "</i></p>", "<h2>" + esc(title) + "</h2>"]
+    sections = [AI_DISCLAIMER, title]
+    if context:
+        blocks.append("<p><i>" + esc(context) + "</i></p>")
+        sections.append(context)
+    blocks.append(replace_plain_emojis_with_premium(markup))
+    sections.append(readable)
 
-    results is a list of search results or None (summarize: no sources).
-    """
-    import re as _re
-    import uuid
-    if text.startswith("```"):
-        text = _re.sub(r"^```[a-zA-Z]*\s*", "", text)
-        text = _re.sub(r"\s*```$", "", text)
-        text = text.strip()
-    text = replace_plain_emojis_with_premium(text)
-    src_urls = " • ".join([r['url'] for r in results[:5]]) if results else ""
-    src_links = " • ".join(
-        f"<a href=\"{esc(r['url'])}\">{esc(r['title'][:60])}</a>"
-        for r in results[:5]
-    ) if results else ""
-    if "<table" in text or "<h2" in text or "<h3" in text:
-        rich_body = "<p><i>" + AI_DISCLAIMER + "</i></p>" + header_rich + text
-        bad = ("<script", "<img", "<button", "tg-button", "<div", "<span", "style=", "onclick")
-        if len(rich_body) > 8000 or any(b in text for b in bad):
-            plain_text = rich_to_plain(rich_body)
-            if len(plain_text) > 3500:
-                plain_text = plain_text[:3500] + "..."
-            if results:
-                plain_text += chr(10) + chr(10) + "منابع: " + src_urls
-            await event.edit(plain_text)
-            return True
-        rich_html = rich_body
-        if results:
-            rich_html += "<h3>منابع</h3><ul>" + "".join(
-                f"<li><a href=\"{esc(r['url'])}\">{esc(r['title'][:80])}</a></li>"
-                for r in results[:5]
-            ) + "</ul>"
-        plain_lines = [ln for ln in rich_to_plain(rich_body).split(chr(10)) if ln.strip()]
-        if results:
-            plain_lines += ["", "منابع: " + src_urls]
-        key = "ai" + uuid.uuid4().hex[:12]
-        await deliver_inline_rich(event, key, "پاسخ هوش مصنوعی", rich_html, plain_lines)
-        return True
-    if "<tg-emoji" in text or "<b>" in text or "<a " in text:
-        body_html = "<i>" + AI_DISCLAIMER + "</i>" + chr(10) + chr(10) + header_html + chr(10) + chr(10) + text
-        if len(body_html) > 3500:
-            body_html = body_html[:3500] + "..."
-        try:
-            if results:
-                await event.edit(body_html + chr(10) + chr(10) + "منابع: " + src_links, parse_mode=ZHTML)
-            else:
-                await event.edit(body_html, parse_mode=ZHTML)
-        except Exception:
-            pt = AI_DISCLAIMER + chr(10) + chr(10) + header_plain + chr(10) + chr(10) + html.unescape(rich_to_plain(text))
-            pt = pt[:3500]
-            if results:
-                pt += chr(10) + chr(10) + "منابع: " + src_urls
-            await event.edit(pt)
-        return True
-    body_plain = AI_DISCLAIMER + chr(10) + chr(10) + header_plain + chr(10) + chr(10) + text
-    if len(body_plain) > 3500:
-        body_plain = body_plain[:3500] + "..."
-    try:
-        if results:
-            await event.edit(html.escape(body_plain) + chr(10) + chr(10) + "منابع: " + src_links, parse_mode=ZHTML)
-        else:
-            await event.edit(html.escape(body_plain), parse_mode=ZHTML)
-    except Exception:
-        if results:
-            await event.edit(body_plain + chr(10) + chr(10) + "منابع: " + src_urls)
-        else:
-            await event.edit(body_plain)
+    links, entries = [], []
+    seen = set()
+    for source in results or []:
+        url = (source.get("url") or "").strip()
+        if url in seen or not web_link(url):
+            continue
+        seen.add(url)
+        label = (source.get("title") or "").strip() or urlsplit(url).hostname
+        links.append(f'<li><a href="{esc(url)}">{esc(label)}</a></li>')
+        entries.append(f"{label} — {url}")
+        if len(links) == 5:
+            break
+    if links:
+        blocks.append("<details><summary>منابع پاسخ</summary><ul>" + "".join(links) + "</ul></details>")
+        sections.append("منابع پاسخ\n" + "\n".join(entries))
+    await send_answer_card(event, title[:80], "".join(blocks), "\n\n".join(sections))
     return True
 
 
@@ -4005,11 +4015,10 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
         "Tables: first row th header cells, other rows td. Max 5 columns, "
         "max 30 rows, short cell text for mobile. Close every tag. "
         "Escape &, <, > in text as &amp; &lt; &gt;, except inside allowed tags. "
-        "Premium emoji: use premium emojis actively where they help: at the start of "
-        "headings, verdicts, list items, and key points, at most 1 per heading/row/item, "
-        "never 2 in a row. Use ONLY the mapping given below, copying the exact "
-        "tg-emoji tag. Never invent an emoji-id. Do not use plain Unicode emojis in Rich "
-        "output; use the premium tags instead. "
+        "Keep the first paragraph useful on its own. Use short Persian section titles "
+        "only when the topic changes, lists for steps, and tables only for comparisons. "
+        "Use an emoji only when it communicates meaning (such as a verdict), using its "
+        "exact tag from the mapping below. Leave ordinary headings and bullets uncluttered. "
         "Do NOT include sources; the bot appends real source links itself. "
         "Do NOT invent URLs. Length: short for simple factual questions; up to about "
         "400 words when the question needs explanation or comparison. Never stop mid-thought. "
@@ -4557,7 +4566,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 if not sum_answer:
                     await event.edit("خلاصه کردن ناموفق بود.", parse_mode=ZHTML)
                     return True
-                await deliver_ai_answer(event, sum_answer, "خلاصه پیام ریپلای‌شده:", "<h2>خلاصه پیام ریپلای‌شده</h2>", "<b>خلاصه پیام ریپلای‌شده:</b>", None)
+                await deliver_ai_answer(event, sum_answer, "خلاصهٔ پیام")
                 return True
             if reply_kind == "rich":
                 return await handle_reply_rich(event, reply_text)
@@ -4601,7 +4610,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 await event.edit("پیام بررسی‌شده: " + " ".join(reply_text.split())[:200] + chr(10) + chr(10) + "بررسی مدل ناموفق بود (" + (LLM_LAST_ERROR or "جواب نداد") + ")؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
                 return True
             excerpt = " ".join(reply_text.split())[:200]
-            await deliver_ai_answer(event, fc_answer, "پیام بررسی‌شده: " + excerpt, "<h2>بررسی واقعی بودن پیام</h2>", "<b>پیام بررسی‌شده:</b> " + esc(excerpt), fc_results)
+            await deliver_ai_answer(event, fc_answer, "راستی‌آزمایی پیام", fc_results, context=excerpt)
             return True
         # FIX(06): نبودِ توکن جستجو دیگر .ai را نمی‌کشد؛ مستقیم می‌رود
         # سراغ جواب «بدون جستجو». هر مرحله سقف زمانی دارد و علت شکست گفته می‌شود.
@@ -4632,13 +4641,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 )
                 return True
             ns_label = "🔕 بدون جستجو — " + search_note + "؛ ممکن است به‌روز نباشد."
-            await deliver_ai_answer(
-                event, fb_answer.strip(),
-                "سوال: " + q_ai + chr(10) + ns_label,
-                "<h2>" + esc(q_ai[:200]) + "</h2><p><i>" + esc(ns_label) + "</i></p>",
-                "<b>سوال:</b> " + esc(q_ai) + chr(10) + "<i>" + esc(ns_label) + "</i>",
-                None,
-            )
+            await deliver_ai_answer(event, fb_answer, q_ai, context=ns_label)
             return True
         await event.edit(f"✍️ {len(results)} نتیجه پیدا شد؛ دارم جواب را می‌نویسم...", parse_mode=ZHTML)
         answer = await _llm_with_budget(q_ai, results)
@@ -4649,55 +4652,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
             lines = [f"{i + 1}. {r['title']} - {r['url']}" for i, r in enumerate(results[:5])]
             await event.edit(f"سوال: {arg.strip()}" + chr(10) + chr(10) + "پاسخ مدل ناموفق بود (" + (LLM_LAST_ERROR or "جواب نداد") + ")؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
             return True
-        text = answer.strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-            text = re.sub(r"\s*```$", "", text)
-            text = text.strip()
-        sources = " • ".join([r['url'] for r in results[:5]])
-        src_links = " • ".join(
-            f"<a href=\"{esc(r['url'])}\">{esc(r['title'][:60])}</a>"
-            for r in results[:5]
-        )
-        q_text = arg.strip()
-        if "<table" in text or "<h2" in text or "<h3" in text:
-            rich_body = "<p><i>" + AI_DISCLAIMER + "</i></p>" + "<h2>" + esc(q_text[:200]) + "</h2>" + text
-            bad = ("<script", "<img", "<button", "tg-button", "<div", "<span", "style=", "onclick")
-            if len(rich_body) > 8000 or any(b in text for b in bad):
-                plain_text = rich_to_plain(rich_body)
-                if len(plain_text) > 3500:
-                    plain_text = plain_text[:3500] + "..."
-                await event.edit(plain_text + chr(10) + chr(10) + "منابع: " + sources)
-                return True
-            rich_html = rich_body
-            rich_html += "<h3>منابع</h3><ul>" + "".join(
-                f"<li><a href=\"{esc(r['url'])}\">{esc(r['title'][:80])}</a></li>"
-                for r in results[:5]
-            ) + "</ul>"
-            plain_lines = [ln for ln in rich_to_plain(rich_body).split(chr(10)) if ln.strip()]
-            plain_lines += ["", "منابع: " + sources]
-            import uuid
-            key = "ai" + uuid.uuid4().hex[:12]
-            await deliver_inline_rich(event, key, "پاسخ هوش مصنوعی", rich_html, plain_lines)
-            return True
-        if "<tg-emoji" in text or "<b>" in text or "<a " in text:
-            body_html = "<i>" + AI_DISCLAIMER + "</i>" + chr(10) + chr(10) + "<b>سوال:</b> " + esc(q_text) + chr(10) + chr(10) + text
-            if len(body_html) > 3500:
-                body_html = body_html[:3500] + "..."
-            try:
-                await event.edit(body_html + chr(10) + chr(10) + "منابع: " + src_links, parse_mode=ZHTML)
-            except Exception:
-                pt = AI_DISCLAIMER + chr(10) + chr(10) + "سوال: " + q_text + chr(10) + chr(10) + html.unescape(rich_to_plain(text))
-                await event.edit(pt[:3500] + chr(10) + chr(10) + "منابع: " + sources)
-            return True
-        body_plain = AI_DISCLAIMER + chr(10) + chr(10) + "سوال: " + q_text + chr(10) + chr(10) + text
-        if len(body_plain) > 3500:
-            body_plain = body_plain[:3500] + "..."
-        try:
-            await event.edit(html.escape(body_plain) + chr(10) + chr(10) + "منابع: " + src_links, parse_mode=ZHTML)
-        except Exception:
-            await event.edit(body_plain + chr(10) + chr(10) + "منابع: " + sources)
-        return True
+        return await deliver_ai_answer(event, answer, q_ai, results)
 
     if cmd in ("rich", "ریچ"):
         if event.is_reply:
@@ -4753,7 +4708,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
         if not sum_answer:
             await event.edit("خلاصه کردن ناموفق بود.", parse_mode=ZHTML)
             return True
-        await deliver_ai_answer(event, sum_answer, "خلاصه پیام ریپلای‌شده:", "<h2>خلاصه پیام ریپلای‌شده</h2>", "<b>خلاصه پیام ریپلای‌شده:</b>", None)
+        await deliver_ai_answer(event, sum_answer, "خلاصهٔ پیام")
         return True
 
     if cmd in ("واقعی", "واقعی؟"):
@@ -4810,7 +4765,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
             await event.edit("پیام بررسی‌شده: " + " ".join(reply_text.split())[:200] + chr(10) + chr(10) + "بررسی مدل ناموفق بود؛ نتایج سرچ:" + chr(10) + chr(10).join(lines))
             return True
         excerpt = " ".join(reply_text.split())[:200]
-        await deliver_ai_answer(event, fc_answer, "پیام بررسی‌شده: " + excerpt, "<h2>بررسی واقعی بودن پیام</h2>", "<b>پیام بررسی‌شده:</b> " + esc(excerpt), fc_results)
+        await deliver_ai_answer(event, fc_answer, "راستی‌آزمایی پیام", fc_results, context=excerpt)
         return True
 
     if cmd in ("makevoice", "ساخت‌ویس"):
