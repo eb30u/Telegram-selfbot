@@ -35,7 +35,7 @@ Setup:
 1. Obtain API_ID and API_HASH from https://my.telegram.org
 2. Create a helper bot via @BotFather, copy BOT_TOKEN, and enable Inline Mode (/setinline).
 3. Configure via .env file or edit the variables below, then run:
-   python3 ketaself.py
+   python3 zero_selfbot.py
 """
 
 import os
@@ -48,7 +48,6 @@ import ast
 import operator
 import asyncio
 import logging
-import shutil
 import uuid
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -65,7 +64,6 @@ from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.functions.channels import GetParticipantRequest
 
 from telethon.extensions import html as _tl_html
-from rich_extras import PACKS, PackEmoji, emoji_slots, replace_rich_emoji
 
 
 class ZeroHTML:
@@ -270,22 +268,15 @@ def _now_local() -> datetime:
         return datetime.now()
     return datetime.now(BOT_TZ).replace(tzinfo=None)
 
-def _clean_env(name: str, default: str = "") -> str:
-    val = os.getenv(name, "").strip()
-    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-        val = val[1:-1].strip()
-    return val or default
+API_ID = int(os.getenv("API_ID", "12345678"))                    # From https://my.telegram.org
+API_HASH = os.getenv("API_HASH", "your_api_hash_here")           # From https://my.telegram.org
+BOT_TOKEN = os.getenv("BOT_TOKEN", "your_helper_bot_token_here") # From @BotFather
 
-
-_RAW_API_ID = _clean_env("API_ID")
-API_ID = int(_RAW_API_ID) if _RAW_API_ID.isdigit() else 12345678  # From https://my.telegram.org
-API_HASH = _clean_env("API_HASH", "your_api_hash_here")           # From https://my.telegram.org
-BOT_TOKEN = _clean_env("BOT_TOKEN", "your_helper_bot_token_here") # From @BotFather
-
-APIFY_TOKEN = _clean_env("APIFY_TOKEN")
-LLM_API_KEY = _clean_env("LLM_API_KEY")
-LLM_MODEL = _clean_env("LLM_MODEL")
-LLM_BASE_URL = _clean_env("LLM_BASE_URL")
+APIFY_TOKEN = os.getenv("APIFY_TOKEN", "")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_MODEL", "")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
 
 # --- Railway deploy (2026-11-07): DATA_DIR + shared Gemini pool ---
 # DATA_DIR: Railway Volume mount (e.g. /data). Sessions + config + downloads
@@ -294,7 +285,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "") or ".")
 DB_PATH = DATA_DIR / "zeroself_config.json"
 DOWNLOAD_DIR = DATA_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-# FIX(11): کش ضدحذف در زیرپوشه‌ی خودش، تا پاک‌کن ۷ روزه فقط فایل‌های خودِ
+# FIX(11): کش ضدحذف در زیرپوشه‌ی خودش، تا پاک‌کن ۱ روزه فقط فایل‌های خودِ
 # کش را ببیند. قبلاً بعد از هر ری‌استارت، MESSAGE_CACHE (در حافظه) خالی
 # می‌شد و فایل‌های قبلی در downloads/ برای همیشه یتیم می‌ماندند (علت اصلی پر شدن دیسک).
 ANTIDELETE_DIR = DOWNLOAD_DIR / "antidelete"
@@ -318,25 +309,12 @@ def _gemini_parse_keys(raw):
     return seen
 
 
-_RAW_GEMINI_KEYS = _gemini_parse_keys(os.getenv("GEMINI_API_KEYS", ""))
-GEMINI_KEYS = list(_RAW_GEMINI_KEYS)
+GEMINI_KEYS = _gemini_parse_keys(os.getenv("GEMINI_API_KEYS", ""))
 if GEMINI_KEYS and not (GEMINI_KEYS_MIN <= len(GEMINI_KEYS) <= GEMINI_KEYS_MAX):
     logger.warning("GEMINI_API_KEYS has %d keys (allowed %d-%d); extra keys ignored", len(GEMINI_KEYS), GEMINI_KEYS_MIN, GEMINI_KEYS_MAX)
     GEMINI_KEYS = GEMINI_KEYS[:GEMINI_KEYS_MAX]
 if not GEMINI_KEYS and LLM_API_KEY:
     GEMINI_KEYS = [LLM_API_KEY]
-
-
-def _resolve_llm_provider(raw_provider: str, base_url: str, has_gemini_keys: bool) -> str:
-    raw = (raw_provider or "").strip()
-    if raw:
-        return raw
-    if (base_url or "").strip() and not has_gemini_keys:
-        return "openai"
-    return "gemini"
-
-
-LLM_PROVIDER = _resolve_llm_provider(os.getenv("LLM_PROVIDER", ""), LLM_BASE_URL, bool(_RAW_GEMINI_KEYS))
 
 
 def _gemini_next_key():
@@ -423,7 +401,7 @@ def _llm_configured() -> bool:
     """FIX(05): قبلاً همه‌جا `if not LLM_API_KEY` چک می‌شد؛ با استخر
     GEMINI_API_KEYS و بدون LLM_API_KEY (کلید رله‌ی قدیمی)، .ai/.خلاصه/.ریچ
     می‌گفتند «کلید تنظیم نشده» در حالی که ۱۱ کلید سالم بود."""
-    if (LLM_PROVIDER or "gemini").strip().lower() == "gemini":
+    if (LLM_PROVIDER or "openai").strip().lower() == "gemini":
         return bool(GEMINI_KEYS or LLM_API_KEY)
     return bool(LLM_API_KEY)
 
@@ -434,18 +412,9 @@ def gemini_pool_health() -> Tuple[int, int]:
     return healthy, len(GEMINI_KEYS)
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.getenv(name, str(default)) or default)
-    except ValueError:
-        return default
-
-
-# Telegram MTProto proxy: laptop (Iran) needs SOCKS on 10812; Railway/Docker has
+# Telegram MTProto proxy: laptop (Iran) needs SOCKS on 10812; Railway has
 # direct internet, so no proxy when RAILWAY_ENVIRONMENT is set or NO_PROXY=1.
-_PROXY_DISABLED = bool(os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1")
-_TG_PROXY_HOST = _clean_env("TELEGRAM_PROXY_HOST", "127.0.0.1")
-_TG_PROXY = None if _PROXY_DISABLED else ("socks5", _TG_PROXY_HOST, _env_int("TELEGRAM_PROXY_PORT", 10812))
+_TG_PROXY = None if (os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1") else ("socks5", "127.0.0.1", int(os.getenv("TELEGRAM_PROXY_PORT", "10812")))
 _TG_SESSION_DIR = DATA_DIR if os.getenv("DATA_DIR") else Path(".")
 
 
@@ -457,10 +426,10 @@ def _socks_proxy_url(default_port: int = 10808) -> Optional[str]:
     _TG_PROXY: اگر NO_PROXY=1 یا RAILWAY_ENVIRONMENT بود، پروکسی خاموش."""
     if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("NO_PROXY") == "1":
         return None
-    explicit = _clean_env("HTTP_PROXY_URL")
-    if explicit:
-        return explicit
-    port = _env_int("SOCKS_PROXY_PORT", default_port)
+    try:
+        port = int(os.getenv("SOCKS_PROXY_PORT", str(default_port)))
+    except ValueError:
+        port = default_port
     return f"socks5://127.0.0.1:{port}"
 
 
@@ -468,22 +437,9 @@ def _ytdlp_proxy_args() -> List[str]:
     url = _socks_proxy_url()
     return ["--proxy", url] if url else []
 
-
-def _find_node_binary() -> Optional[str]:
-    """Locate a Node.js binary for yt-dlp JS runtimes without hardcoding one user path."""
-    env_node = _clean_env("NODE_PATH")
-    if env_node and Path(env_node).exists():
-        return env_node
-    which_node = shutil.which("node")
-    if which_node:
-        return which_node
-    legacy = Path("/home/imyou/node22/bin/node")
-    return str(legacy) if legacy.exists() else None
-
-
 # /start attribution on the helper bot ("made by" + GitHub link).
-MAKER_NAME = os.getenv("MAKER_NAME", "eb30u")
-MAKER_GITHUB_URL = os.getenv("MAKER_GITHUB_URL", "https://github.com/eb30u")
+MAKER_NAME = os.getenv("MAKER_NAME", "achhlhzadh9-ctrl")
+MAKER_GITHUB_URL = os.getenv("MAKER_GITHUB_URL", "https://github.com/achhlhzadh9-ctrl")
 START_TIME = time.time()
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -639,6 +595,13 @@ db = ConfigManager(DB_PATH)
 # Sessions: on Railway supply StringSession strings via SESSION_STRING /
 # HELPER_SESSION_STRING — no session-file upload needed. Without them, local
 # .session files under DATA_DIR are used (laptop behaviour).
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)) or default)
+    except ValueError:
+        return default
+
+
 # FIX(10): Telethon پیش‌فرض retry_delay=1 ثانیه بدون backoff دارد؛ با اینترنت
 # قطع (DNS فوری خطا می‌دهد) دو کلاینت پشت هم تلاش می‌کردند و بعد از تمام شدن
 # retryها پروسه می‌مرد، systemd بعد از ۳۰ ثانیه دوباره کل استارت (get_dialogs و...)
@@ -652,20 +615,12 @@ _TG_CLIENT_KW = dict(
 
 def _make_client(session_name: str, session_string: str) -> TelegramClient:
     if session_string:
-        try:
-            session = StringSession(session_string)
-        except Exception as exc:
-            raise SystemExit(
-                f"Invalid session string for {session_name}: check SESSION_STRING / HELPER_SESSION_STRING."
-            ) from exc
-        return TelegramClient(session, API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
+        return TelegramClient(StringSession(session_string), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
     return TelegramClient(str(_TG_SESSION_DIR / session_name), API_ID, API_HASH, proxy=_TG_PROXY, **_TG_CLIENT_KW)
 
 
-SESSION_STRING = _clean_env("SESSION_STRING")
-HELPER_SESSION_STRING = _clean_env("HELPER_SESSION_STRING")
-user_client = _make_client("zeroself_user", SESSION_STRING)
-bot_client = _make_client("zeroself_helper", HELPER_SESSION_STRING)
+user_client = _make_client("zeroself_user", os.getenv("SESSION_STRING", "").strip())
+bot_client = _make_client("zeroself_helper", os.getenv("HELPER_SESSION_STRING", "").strip())
 # Rich HTML (bold, code, quotes, spoilers, custom emoji) is the default for both clients.
 # Individual calls can still pass formatting_entities for Telegram-native entities.
 user_client.parse_mode = ZHTML
@@ -2392,8 +2347,8 @@ async def search_music_list(query: str, n: int = 5):
         "--print", "%(id)s	%(title)s	%(duration_string)s	%(duration)s",
         f"ytsearch{n + 4}:{query}",
     ]
-    node = _find_node_binary()
-    if node:
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     proc = await asyncio.create_subprocess_exec(
         *cmdline, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -2436,8 +2391,8 @@ async def download_music_file(query_or_url: str):
         "--extract-audio", "--audio-format", "mp3", "--audio-quality", "192K",
         "--no-warnings", "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    node = _find_node_binary()
-    if node:
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     if query_or_url.startswith("http"):
         cmdline.append(query_or_url)
@@ -2482,8 +2437,8 @@ async def download_youtube_video(link: str):
         "--merge-output-format", "mp4", "--no-warnings",
         "-o", str(tmpdir / "%(title)s.%(ext)s"),
     ]
-    node = _find_node_binary()
-    if node:
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     cmdline.append(link)
     proc = await asyncio.create_subprocess_exec(
@@ -2681,8 +2636,8 @@ async def get_link_song_query(url: str):
         "--print", "%(track)s", "--print", "%(artist)s", "--print", "%(title)s",
         url,
     ]
-    node = _find_node_binary()
-    if node:
+    node = Path("/home/imyou/node22/bin/node")
+    if node.exists():
         cmdline += ["--js-runtimes", f"node:{node}"]
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -3165,8 +3120,7 @@ def answer_markup(text):
     if fence:
         value = fence.group(1)
     allowed = {"h1", "h2", "h3", "p", "b", "i", "u", "code", "pre", "ul", "ol",
-               "li", "blockquote", "a", "table", "tr", "th", "td", "br", "tg-emoji",
-               "details", "summary", "hr", "input"}
+               "li", "blockquote", "a", "table", "tr", "th", "td", "br", "tg-emoji"}
 
     def literal():
         return "<p>" + esc(value).replace("\n", "<br>") + "</p>", value
@@ -3174,10 +3128,7 @@ def answer_markup(text):
     if not re.search(r"<[a-zA-Z]", value) or "<!" in value or "<?" in value:
         return literal()
     try:
-        xml = re.sub(r"<(br|hr)\s*/?>", r"<\1/>", value)
-        xml = re.sub(r'<input type="checkbox"( checked)?\s*/?>',
-                     lambda m: '<input type="checkbox"' + (' checked="checked"' if m[1] else "") + '/>', xml)
-        root = ElementTree.fromstring("<root>" + xml + "</root>")
+        root = ElementTree.fromstring("<root>" + re.sub(r"<br\s*/?>", "<br/>", value) + "</root>")
     except ElementTree.ParseError:
         return literal()
     for element in root.iter():
@@ -3192,9 +3143,6 @@ def answer_markup(text):
         elif tag == "tg-emoji":
             if set(attrs) != {"emoji-id"} or not re.fullmatch(r"[0-9]{1,20}", attrs["emoji-id"]):
                 return literal()
-        elif tag == "input":
-            if attrs not in ({"type": "checkbox"}, {"type": "checkbox", "checked": "checked"}):
-                return literal()
         elif attrs:
             return literal()
 
@@ -3207,16 +3155,13 @@ def answer_markup(text):
             if child.tag == "li":
                 prefix = f"{index}. " if node.tag == "ol" else "• "
                 segment = prefix + segment.strip() + "\n"
-            elif child.tag in ("br", "hr"):
+            elif child.tag == "br":
                 segment = "\n"
-            elif child.tag == "input":
-                segment = "[x] " if child.get("checked") else "[ ] "
             elif child.tag in ("th", "td"):
                 segment += " | " if index < len(node) else ""
             elif child.tag == "a" and child.attrib["href"] != segment:
                 segment += " (" + child.attrib["href"] + ")"
-            elif child.tag in ("h1", "h2", "h3", "p", "pre", "blockquote", "tr",
-                              "ul", "ol", "table", "details", "summary"):
+            elif child.tag in ("h1", "h2", "h3", "p", "pre", "blockquote", "tr", "ul", "ol", "table"):
                 segment = "\n" + segment.strip("\n") + "\n"
             parts.extend((segment, child.tail or ""))
         return "".join(parts)
@@ -3228,50 +3173,9 @@ def answer_markup(text):
     return (value, readable) if readable else literal()
 
 
-async def send_answer_card(event, title, rich_html, fallback, *, direct=False, unicode_html=None):
-    """Try native delivery; keep the command message until delivery succeeds."""
+async def send_answer_card(event, title, rich_html, fallback):
+    """Keep the original reply in place until the inline card has been sent."""
     from telethon import utils
-    if direct:
-        try:
-            peer = await event.get_input_chat()
-            if peer is None:
-                raise RuntimeError("Missing Rich destination")
-            reply_to = None
-            if event.reply_to_msg_id is not None:
-                header = getattr(getattr(event, "message", None), "reply_to", None)
-                reply_to = types.InputReplyToMessage(
-                    reply_to_msg_id=event.reply_to_msg_id,
-                    top_msg_id=getattr(header, "reply_to_top_id", None),
-                )
-            first_request = functions.messages.SendMessageRequest(
-                peer=peer, message="", rich_message=input_rich_html(rich_html), reply_to=reply_to,
-            )
-        except (AttributeError, TypeError, RuntimeError):
-            # Older client layers can still use the helper, without reattempting
-            # a Premium send through a different identity.
-            rich_html = unicode_html or rich_html
-        else:
-            candidates = [rich_html] + ([unicode_html] if unicode_html and unicode_html != rich_html else [])
-            for idx, variant in enumerate(candidates):
-                request = first_request if idx == 0 else functions.messages.SendMessageRequest(
-                    peer=peer, message="", rich_message=input_rich_html(variant), reply_to=reply_to,
-                )
-                try:
-                    await user_client(request)
-                except RPCError as exc:
-                    code = getattr(exc, "code", None) or getattr(type(exc), "code", None)
-                    explicit_emoji_rejection = (unicode_html and variant != unicode_html and
-                                                "PREMIUM" in (type(exc).__name__ + str(exc)).upper())
-                    if code not in (400, 403) and not explicit_emoji_rejection:
-                        raise
-                    logger.info("Direct Rich answer rejected (%s)", type(exc).__name__)
-                else:
-                    try:
-                        await event.delete()
-                    except Exception as exc:
-                        logger.info("Could not remove status message (%s)", type(exc).__name__)
-                    return
-            rich_html = unicode_html or rich_html
     key = "card" + uuid.uuid4().hex
     INLINE_RICH_CACHE[key] = {"html": rich_html, "title": title}
     try:
@@ -3404,141 +3308,65 @@ def text_to_rich(text):
         return out
 
     def _cells(line):
-        line = line.removeprefix("|").removesuffix("|")
-        return [c.strip() for c in line.split("|")]
+        return [c.strip() for c in line.strip().strip("|").split("|")]
 
-    def _is_sep(cells, width):
-        return len(cells) == width and all(_re.fullmatch(r":?-{3,}:?", c) for c in cells)
+    def _is_sep(cells):
+        cells = [c for c in cells if c]
+        return bool(cells) and all(set(c) <= set("-: ") and "-" in c for c in cells)
 
-    def _framed(line):
-        return line.startswith("|") and line.endswith("|")
-
-    def _table_at(index):
-        header = lines[index]
-        if "|" not in header or index + 1 >= len(lines):
-            return None
-        first = _cells(header)
-        width = len(first)
-        if width < 2 or not any(first):
-            return None
-        next_line = lines[index + 1]
-        has_separator = _is_sep(_cells(next_line), width)
-        if not has_separator and not (_framed(header) and _framed(next_line)):
-            return None
-        start = index + (2 if has_separator else 1)
-        if start >= len(lines) or "|" not in lines[start]:
-            return None
-        row = _cells(lines[start])
-        if len(row) != width or _is_sep(row, width) or not any(row):
-            return None
-        return first, start, width, not has_separator
-
-    def _heading(line):
-        md = _re.fullmatch(r"#{1,6}\s+(.+)", line)
-        if md:
-            return md.group(1)
-        if len(line) >= 5 and line[:2] in ("**", "__") and line.endswith(line[:2]):
-            return line[2:-2].strip()
-        if line.endswith(":") and 1 < len(line) <= 80 and "|" not in line:
-            return line[:-1].strip()
-        return None
-
-    list_item = _re.compile(r"^([\-\u2022\*\u2013]|\d+[.)])\s+(.+)$")
-    task_item = _re.compile(r"^\[([ xX])\]\s+(.+)$")
-    details_open = _re.compile(r"^:::details\s+(.+)$")
-    fence_open = _re.compile(r"^```(?:[a-zA-Z0-9_+-]+)?$")
-    divider = _re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
-
-    def _special(line):
-        return (line.startswith("> ") or bool(divider.fullmatch(line))
-                or bool(details_open.fullmatch(line)) or bool(fence_open.fullmatch(line)))
-
-    original_lines = (text or "").splitlines()
-    lines = [line.strip() for line in original_lines]
+    raw_lines = (text or "").splitlines()
     out = []
     i = 0
-    while i < len(lines):
-        line = lines[i]
+    while i < len(raw_lines):
+        line = raw_lines[i].strip()
         if not line:
             i += 1
             continue
-        if fence_open.fullmatch(line):
-            end = next((j for j in range(i + 1, len(lines)) if lines[j] == "```"), None)
-            if end is not None:
-                out.append("<pre><code>" + esc("\n".join(original_lines[i + 1:end])) + "</code></pre>")
-                i = end + 1
-                continue
-        details = details_open.fullmatch(line)
-        if details:
-            # One level of folding. The body is literal text rather than a
-            # recursive parser, so editing an unfinished block is harmless.
-            end = next((j for j in range(i + 1, len(lines)) if lines[j] == ":::"), None)
-            if end is not None and any(lines[i + 1:end]):
-                title = _rich_inline(details.group(1))
-                content = "<br>".join(_rich_inline(part) for part in lines[i + 1:end])
-                out.append(f"<details><summary>{title}</summary><p>{content}</p></details>")
-                i = end + 1
-                continue
-        if divider.fullmatch(line):
-            out.append("<hr>")
-            i += 1
-            continue
-        if line.startswith("> "):
-            quoted = []
-            while i < len(lines) and lines[i].startswith("> "):
-                quoted.append(_rich_inline(lines[i][2:]))
-                i += 1
-            out.append("<blockquote>" + "<br>".join(quoted) + "</blockquote>")
-            continue
-        table = _table_at(i)
-        if table:
-            header, i, width, require_frame = table
-            rows = [header]
-            while i < len(lines) and "|" in lines[i]:
-                if require_frame and not _framed(lines[i]):
-                    break
-                cells = _cells(lines[i])
-                if len(cells) != width or _is_sep(cells, width) or not any(cells):
-                    break
+        if "|" in line:
+            rows = []
+            while i < len(raw_lines) and "|" in raw_lines[i]:
+                cells = _cells(raw_lines[i])
+                if _is_sep(cells):
+                    i += 1
+                    continue
                 rows.append(cells)
                 i += 1
-            out.append("<table>")
-            for ri, row in enumerate(rows):
-                tag = "th" if ri == 0 else "td"
-                out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
-            out.append("</table>")
+            if rows:
+                out.append("<table>")
+                for ri, row in enumerate(rows):
+                    tag = "th" if ri == 0 else "td"
+                    out.append("<tr>" + "".join(f"<{tag}>{_rich_inline(c)}</{tag}>" for c in row) + "</tr>")
+                out.append("</table>")
             continue
-        lm = list_item.match(line)
+        lm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", line)
         if lm:
-            ordered = lm.group(1)[0].isdigit()
+            ordered = bool(_re.match(r"^\d+[.)]\s+", line))
             items = []
-            while i < len(lines):
-                ilm = list_item.match(lines[i])
-                if not ilm or ilm.group(1)[0].isdigit() != ordered:
+            while i < len(raw_lines):
+                ilm = _re.match(r"^([\-•\*–]\s+|\d+[.)]\s+)(.+)$", raw_lines[i].strip())
+                if not ilm:
+                    break
+                is_num = bool(_re.match(r"^\d+[.)]\s+", raw_lines[i].strip()))
+                if is_num != ordered:
                     break
                 items.append(ilm.group(2).strip())
                 i += 1
             tag = "ol" if ordered else "ul"
-            rendered = []
-            for item in items:
-                task = task_item.fullmatch(item) if not ordered else None
-                if task:
-                    checked = " checked" if task[1].lower() == "x" else ""
-                    rendered.append(f'<li><input type="checkbox"{checked}>{_rich_inline(task[2])}</li>')
-                else:
-                    rendered.append(f"<li>{_rich_inline(item)}</li>")
-            out.append(f"<{tag}>" + "".join(rendered) + f"</{tag}>")
+            out.append(f"<{tag}>" + "".join(f"<li>{_rich_inline(it)}</li>" for it in items) + f"</{tag}>")
             continue
-        heading = _heading(line)
-        if heading:
-            out.append("<h3>" + _rich_inline(heading) + "</h3>")
+        if len(line) >= 4 and ((line.startswith("**") and line.endswith("**")) or (line.startswith("__") and line.endswith("__"))):
+            out.append("<h3>" + _rich_inline(line.strip("*_")) + "</h3>")
+            i += 1
+            continue
+        if line.endswith(":") and len(line) <= 80:
+            out.append("<h3>" + _rich_inline(line[:-1].strip()) + "</h3>")
             i += 1
             continue
         para = [line]
         i += 1
-        while i < len(lines):
-            nxt = lines[i]
-            if not nxt or list_item.match(nxt) or _heading(nxt) or _table_at(i) or _special(nxt):
+        while i < len(raw_lines):
+            nxt = raw_lines[i].strip()
+            if not nxt or "|" in nxt or _re.match(r"^[\-•\*–]\s+|\d+[.)]\s+", nxt) or (nxt.endswith(":") and len(nxt) <= 80):
                 break
             para.append(nxt)
             i += 1
@@ -3574,135 +3402,9 @@ def replace_plain_emojis_with_premium(html_text):
                    for i, part in enumerate(fragments))
 
 
-RICH_PACK_CACHE = {}
-
-
-async def load_rich_pack(alias):
-    """Look up authoritative Telegram document IDs and their original emoji."""
-    if alias not in PACKS:
-        return ()
-    slug = PACKS[alias][0]
-    cached = RICH_PACK_CACHE.get(alias)
-    if cached and cached[0] > time.monotonic():
-        return cached[1]
-    result = await user_client(functions.messages.GetStickerSetRequest(
-        stickerset=types.InputStickerSetShortName(short_name=slug), hash=0,
-    ))
-    if not getattr(getattr(result, "set", None), "emojis", False):
-        return ()
-    items = []
-    for document in result.documents:
-        for attr in getattr(document, "attributes", ()):
-            if isinstance(attr, types.DocumentAttributeCustomEmoji) and attr.alt and document.id:
-                items.append(PackEmoji(document.id, attr.alt, bool(attr.free)))
-                break
-    items = tuple(items)
-    if items:
-        RICH_PACK_CACHE[alias] = (time.monotonic() + 900, items)
-    return items
-
-
-async def resolve_rich_emoji(text):
-    slots = emoji_slots(text)
-    packs = {}
-    resolved = {}
-    for token, (alias, index) in slots.items():
-        if alias not in packs:
-            try:
-                packs[alias] = await load_rich_pack(alias)
-            except (RPCError, OSError) as exc:
-                logger.info("Rich emoji pack unavailable: %s (%s)", alias, type(exc).__name__)
-                packs[alias] = ()
-        items = packs[alias]
-        if index <= len(items):
-            resolved[token] = items[index - 1]
-    return resolved
-
-
-_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-
-
-def _ascii_digits(text: str) -> str:
-    """Normalize Persian and Arabic-Indic digits to ASCII digits."""
-    return (text or "").translate(_DIGIT_TRANSLATION)
-
-
-async def show_rich_packs(event, arg):
-    parts = arg.lower().split()
-    if not parts:
-        chunks = ["<h3>پک‌های ایموجی کتاسلف</h3>", "<p>برای دیدن نمونه و کد هر ایموجی: <code>.richpacks iran</code></p>"]
-        for group, label in (("fa", "ایرانی و فارسی"), ("world", "بین‌المللی")):
-            chunks.extend((f"<h3>{label}</h3>", "<ul>"))
-            for alias, (slug, name, region) in PACKS.items():
-                if region == group:
-                    chunks.append(f'<li><a href="https://t.me/addemoji/{slug}">{esc(name)}</a> · <code>{alias}</code></li>')
-            chunks.append("</ul>")
-        card, plain = answer_markup("\n".join(chunks))
-        return await send_answer_card(event, "پک‌های ایموجی", card, plain, direct=True)
-    alias = parts[0]
-    num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
-    if alias not in PACKS or len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[1-9][0-9]{0,2}", num)):
-        return await event.edit("استفاده: .richpacks یا .richpacks iran 2")
-    page = int(num) if len(parts) == 2 else 1
-    slug, label, _ = PACKS[alias]
-    try:
-        items = await load_rich_pack(alias)
-    except (RPCError, OSError) as exc:
-        logger.info("Rich emoji preview unavailable: %s (%s)", alias, type(exc).__name__)
-        items = ()
-    if not items:
-        return await event.edit(f"پیش‌نمایش پک فعلاً در دسترس نیست: https://t.me/addemoji/{slug}", link_preview=False)
-    size = 12
-    pages = (len(items) + size - 1) // size
-    if page > pages:
-        return await event.edit(f"این پک {pages} صفحه دارد.")
-    rows, unicode_rows = [], []
-    start = (page - 1) * size
-    for index, item in enumerate(items[start:start + size], start + 1):
-        token = f":{alias}:{index}:"
-        suffix = f" <code>{token}</code>" + (" · آزاد" if item.free else "")
-        rows.append(f"<li>{item.rich_html()}{suffix}</li>")
-        unicode_rows.append(f"<li>{esc(item.alt)}{suffix}</li>")
-    header = f'<h3>{esc(label)} · {page}/{pages}</h3><p><a href="https://t.me/addemoji/{slug}">باز کردن پک در تلگرام</a></p>'
-    premium = header + "<ul>" + "".join(rows) + "</ul>"
-    unicode_html = header + "<ul>" + "".join(unicode_rows) + "</ul>"
-    _, plain = answer_markup(unicode_html)
-    return await send_answer_card(event, label, premium, plain, direct=True, unicode_html=unicode_html)
-
-
-RICH_DEMO = """## نمونهٔ Rich Message
-وضعیت گزارش :outline:1:
-> این یک نقل‌قول درون کارت است.
----
-| بخش | وضعیت |
-| --- | --- |
-| متن فارسی | آماده |
-| ایموجی | :iran:1: |
-- [x] ساخت کارت
-- [ ] بررسی روی گوشی
-:::details جزئیات بیشتر
-این بخش با لمس عنوان باز می‌شود.
-:::
-```
-ketaself --help
-```"""
-
-
-async def handle_reply_rich(event, reply_text, *, use_ai=False):
-    """Format locally by default; only .ai rich opts in to model processing."""
+async def handle_reply_rich(event, reply_text):
+    """AI Rich conversion for a message, shared by .ai rich and .rich. Returns True when handled."""
     await event.edit("در حال آماده‌سازی قالب پیام…", parse_mode=ZHTML)
-    if not use_ai or not _llm_configured() or len(reply_text) > 8000:
-        markup, _ = answer_markup(text_to_rich(reply_text))
-        title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
-        resolved = await resolve_rich_emoji(reply_text)
-        premium = replace_rich_emoji(markup, resolved)
-        if premium != markup:
-            unicode_html = replace_rich_emoji(markup, resolved, premium=False)
-            _, plain = answer_markup(unicode_html)
-            await send_answer_card(event, title, premium, plain, direct=True, unicode_html=unicode_html)
-        else:
-            await send_answer_card(event, title, markup, reply_text, direct=True)
-        return True
     rich_prompt = """You are a Persian Rich formatter. Reformat the given message as Rich HTML ONLY, no markdown, no code fences, no text outside HTML.
 Preserve the original message exactly: same wording, same facts, numbers, names, and codes, in the same order. Do NOT summarize, do NOT omit anything, do NOT invent facts, do NOT add new headings, titles, introductions, or conclusions that are not in the original message. Use headings only for section titles already present in the message.
 Turn tabular data into a real table, bullet lines into a list, numbered lines into a numbered list, and section titles into headings, so the message reads well on mobile.
@@ -3716,7 +3418,9 @@ Keep the author's emojis. Do not add decorative emojis to headings or list items
         f"- {name}: <tg-emoji emoji-id=\"{did}\">{ch}</tg-emoji>"
         for name, (ch, did) in AI_EMOJI_MAP.items()
     )
-    formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
+    formatted = None
+    if _llm_configured() and len(reply_text) <= 8000:
+        formatted = await llm_answer("", [], system_prompt_override=rich_prompt, user_prompt_override=reply_text)
     markup, _ = answer_markup(formatted or text_to_rich(reply_text))
     title = " ".join(reply_text.split())[:50] or "پیام قالب‌بندی‌شده"
     await send_answer_card(event, title, replace_plain_emojis_with_premium(markup), reply_text)
@@ -4278,7 +3982,7 @@ async def llm_answer(question, results, system_prompt_override=None, user_prompt
     chat completions API; gemini uses generateContent. Returns plain text or
     None on failure, so the caller can fall back to the raw search results.
     """
-    provider = (LLM_PROVIDER or "gemini").strip().lower()
+    provider = (LLM_PROVIDER or "openai").strip().lower()
     model = (model_override or LLM_MODEL or "").strip()
     if provider == "gemini":
         model = model or "gemini-3.8-flash"
@@ -4598,9 +4302,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 ("🧠", f"{p}خلاصه", "ریپلای روی پیام: خلاصه همان پیام"),
                 ("🧠", f"{p}واقعی؟", "ریپلای روی پیام: بررسی واقعی بودن با حکم و دلیل"),
                 ("🧠", f"{p}ai ریچ کن", "ریپلای روی پیام: تبدیل همان پیام به ریچ"),
-                ("✨", f"{p}rich", "ریپلای یا متن مستقیم: قالب Rich HTML بدون هوش مصنوعی"),
-                ("💎", f"{p}richpacks", "پک‌های ایموجی فارسی و بین‌المللی؛ نمونه: .richpacks iran"),
-                ("🎨", f"{p}richdemo", "نمایش یک نمونهٔ کامل Rich Message"),
+                ("✨", f"{p}rich", "ریپلای روی پیام یا متن مستقیم: تبدیل به ریچ با هوش مصنوعی و ایموجی پریمیوم"),
                 ("🎙", f"{p}tts زن شاد متن", "متن مستقیم: ویس با صدای زن و احساس شاد"),
                 ("🎙", f"{p}tts زن شاد متن + ریپلای", "ریپلای روی پیام + متن خودت: متن خودت خوانده می‌شود، ویس روی همان پیام می‌رود"),
                 ("🎙", f"{p}tts زن شاد + ریپلای", "ریپلای بدون متن: پیام ریپلای‌شده خوانده می‌شود"),
@@ -4867,7 +4569,7 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
                 await deliver_ai_answer(event, sum_answer, "خلاصهٔ پیام")
                 return True
             if reply_kind == "rich":
-                return await handle_reply_rich(event, reply_text, use_ai=True)
+                return await handle_reply_rich(event, reply_text)
             if not APIFY_TOKEN:
                 await event.edit("توکن Apify تنظیم نشده است.", parse_mode=ZHTML)
                 return True
@@ -4952,26 +4654,6 @@ async def zeroself_v3_commands(event, cmd: str, arg: str) -> bool:
             return True
         return await deliver_ai_answer(event, answer, q_ai, results)
 
-    if cmd in ("richpacks", "پکریچ"):
-        await show_rich_packs(event, arg)
-        return True
-    if cmd in ("richdemo", "نمونهریچ"):
-        return await handle_reply_rich(event, RICH_DEMO)
-    if cmd in ("richemoji", "ایموجیریچ"):
-        parts = arg.lower().split()
-        num = _ascii_digits(parts[1]) if len(parts) == 2 else ""
-        if len(parts) != 2 or parts[0] not in PACKS or not re.fullmatch(r"[1-9][0-9]{0,2}", num):
-            await event.edit("نمونه: .richemoji iran 1  |  فهرست: .richpacks")
-            return True
-        token = f":{parts[0]}:{num}:"
-        resolved = await resolve_rich_emoji(token)
-        if token not in resolved:
-            await event.edit("ایموجی پیدا نشد. شماره را با .richpacks دوباره بررسی کن.")
-            return True
-        item = resolved[token]
-        await send_answer_card(event, "ایموجی", f"<p>{item.rich_html()}</p>", item.alt,
-                               direct=True, unicode_html=f"<p>{esc(item.alt)}</p>")
-        return True
     if cmd in ("rich", "ریچ"):
         if event.is_reply:
             reply_msg = await event.get_reply_message()
@@ -6324,17 +6006,17 @@ async def incoming_message_handler(event: events.NewMessage.Event):
                     logger.info("anti-delete cache full, evicted %s", old_item["media_path"])
                 except OSError:
                     pass
-        # Auto-delete cached media older than 7 days: the file is only
-        # needed to restore a deleted message; after a week the entry is
+        # Auto-delete cached media older than 1 day: the file is only
+        # needed to restore a deleted message; after a day the entry is
         # dropped and its file removed so downloads/ does not fill up.
         # (Entries from before this change have no 'ts' and are kept.)
         _now = time.time()
         for _ck, _cv in list(MESSAGE_CACHE.items()):
-            if _cv.get("media_path") and _now - _cv.get("ts", _now) > 7 * 24 * 3600:
+            if _cv.get("media_path") and _now - _cv.get("ts", _now) > 1 * 24 * 3600:
                 MESSAGE_CACHE.pop(_ck, None)
                 try:
                     os.remove(_cv["media_path"])
-                    logger.info("anti-delete cache expired (>7d), deleted %s", _cv["media_path"])
+                    logger.info("anti-delete cache expired (>1d), deleted %s", _cv["media_path"])
                 except OSError:
                     pass
 
@@ -6615,8 +6297,8 @@ async def profile_clock_loop():
         await asyncio.sleep(20)
 
 
-def _antidelete_janitor_once(max_age_days: float = 7, now: Optional[float] = None) -> int:
-    """فقط فایل‌های داخل downloads/antidelete قدیمی‌تر از ۷ روز. هیچ جای دیگری را لمس نمی‌کند."""
+def _antidelete_janitor_once(max_age_days: float = 1, now: Optional[float] = None) -> int:
+    """فقط فایل‌های داخل downloads/antidelete قدیمی‌تر از ۱ روز. هیچ جای دیگری را لمس نمی‌کند."""
     now = now or time.time()
     removed = 0
     for f in ANTIDELETE_DIR.glob("*"):
@@ -6634,7 +6316,7 @@ async def antidelete_janitor_loop():
         try:
             n = await asyncio.to_thread(_antidelete_janitor_once)
             if n:
-                logger.info("anti-delete janitor removed %d file(s) older than 7 days", n)
+                logger.info("anti-delete janitor removed %d file(s) older than 1 day", n)
         except Exception as e:
             logger.warning(f"anti-delete janitor warning: {e}")
         await asyncio.sleep(3600)
@@ -6699,46 +6381,12 @@ async def _supervise_client(client, name: str, sleep=asyncio.sleep, stable_after
             logger.warning("%s reconnect failed (%s)", name, type(e).__name__)
 
 
-def _validate_startup_config() -> List[str]:
-    """Verify required environment variables and session availability before connecting."""
-    errors: List[str] = []
-    if not _RAW_API_ID or not _RAW_API_ID.isdigit() or API_ID == 12345678:
-        errors.append("API_ID is missing or invalid (get it from https://my.telegram.org).")
-    if not API_HASH or API_HASH == "your_api_hash_here":
-        errors.append("API_HASH is missing or invalid (get it from https://my.telegram.org).")
-    if not BOT_TOKEN or BOT_TOKEN == "your_helper_bot_token_here" or ":" not in BOT_TOKEN:
-        errors.append("BOT_TOKEN is missing or invalid (get it from @BotFather).")
-    non_interactive = bool(os.getenv("RAILWAY_ENVIRONMENT") or not sys.stdin.isatty())
-    has_local_user_session = (_TG_SESSION_DIR / "zeroself_user.session").exists()
-    if non_interactive and not SESSION_STRING and not has_local_user_session:
-        errors.append(
-            "SESSION_STRING is required in non-interactive/Railway environments "
-            "(generate it locally with: python3 setup_session.py)."
-        )
-    return errors
-
-
 async def main():
     global OWNER_ID, BOT_USERNAME, ACCOUNT_PREMIUM
 
     print("====================================================")
     print("   🪐 Starting KetaSelf Ultra v4.2 (Telegram 2026)  ")
     print("====================================================")
-
-    config_errors = _validate_startup_config()
-    if config_errors:
-        for err in config_errors:
-            logger.error("Configuration error: %s", err)
-        raise SystemExit(1)
-
-    logger.info(
-        "Startup config: DATA_DIR=%s LLM_PROVIDER=%s gemini_keys=%d BOT_TZ=%s proxy=%s",
-        DATA_DIR,
-        LLM_PROVIDER,
-        len(GEMINI_KEYS),
-        BOT_TZ or "UTC",
-        "on" if _TG_PROXY else "off",
-    )
 
     await user_client.start()
     me = await user_client.get_me()
